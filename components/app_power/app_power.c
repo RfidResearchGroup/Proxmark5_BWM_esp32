@@ -1,6 +1,8 @@
 // Runtime power-save switch. See app_power.h.
 #include "app_power.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "sdkconfig.h"
 #if CONFIG_PM_ENABLE
 #include "esp_pm.h"
@@ -30,6 +32,9 @@ static void hold_cpu_lock(bool hold) {
 #endif
 
 static bool s_full_speed_hold = false;
+static bool s_link_busy_hold = false;
+// The holds change from the OTA, BLE and esp_timer tasks.
+static SemaphoreHandle_t s_hold_mutex = NULL;
 
 // DFS + light sleep on (save) or the always-on clock (!save)
 static esp_err_t apply_pm(bool save) {
@@ -56,7 +61,7 @@ static esp_err_t apply_pm(bool save) {
 }
 
 static esp_err_t apply(bool enabled) {
-    esp_err_t err = apply_pm(enabled && !s_full_speed_hold);
+    esp_err_t err = apply_pm(enabled && !s_full_speed_hold && !s_link_busy_hold);
     if (err != ESP_OK) {
         return err;
     }
@@ -65,6 +70,10 @@ static esp_err_t apply(bool enabled) {
 }
 
 esp_err_t app_power_init(bool enabled) {
+    s_hold_mutex = xSemaphoreCreateMutex();
+    if (s_hold_mutex == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
 #if CONFIG_PM_ENABLE
     esp_err_t err = esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "pwrsave_off", &s_cpu_lock);
     if (err != ESP_OK) {
@@ -88,10 +97,25 @@ bool app_power_get_enabled(void) {
     return s_enabled;
 }
 
-esp_err_t app_power_hold_full_speed(bool hold) {
-    if (hold == s_full_speed_hold) {
-        return ESP_OK;
+// Sets one hold flag and applies the result of all of them.
+static esp_err_t set_hold(bool *flag, bool hold) {
+    if (s_hold_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
-    s_full_speed_hold = hold;
-    return apply_pm(s_enabled && !hold);
+    xSemaphoreTake(s_hold_mutex, portMAX_DELAY);
+    esp_err_t err = ESP_OK;
+    if (hold != *flag) {
+        *flag = hold;
+        err = apply_pm(s_enabled && !s_full_speed_hold && !s_link_busy_hold);
+    }
+    xSemaphoreGive(s_hold_mutex);
+    return err;
+}
+
+esp_err_t app_power_hold_full_speed(bool hold) {
+    return set_hold(&s_full_speed_hold, hold);
+}
+
+esp_err_t app_power_hold_link_busy(bool hold) {
+    return set_hold(&s_link_busy_hold, hold);
 }

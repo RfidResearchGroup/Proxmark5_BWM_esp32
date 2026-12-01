@@ -118,6 +118,10 @@ typedef struct {
     int64_t last_activity_us;
     // Relaxes the interval once the link goes idle; runs only while connected.
     esp_timer_handle_t idle_timer;
+    // Set via app_ble_set_busy_callback(); busy is changed under busy_mutex.
+    app_ble_busy_callback_t busy_callback;
+    bool busy;
+    SemaphoreHandle_t busy_mutex;
 } app_ble_ctx_t;
 
 static app_ble_ctx_t *s_ctx = NULL;
@@ -160,10 +164,30 @@ static void app_ble_request_itvl(bool fast) {
 }
 
 /**
+ * @brief Reports a busy link change to the busy callback.
+ *
+ * @param busy true while data moves
+ */
+static void app_ble_set_busy(bool busy) {
+    if (s_ctx->busy == busy) {
+        return;
+    }
+    xSemaphoreTake(s_ctx->busy_mutex, portMAX_DELAY);
+    if (s_ctx->busy != busy) {
+        s_ctx->busy = busy;
+        if (s_ctx->busy_callback) {
+            s_ctx->busy_callback(busy);
+        }
+    }
+    xSemaphoreGive(s_ctx->busy_mutex);
+}
+
+/**
  * @brief Records that data moved on the link and speeds it up if it was relaxed.
  */
 static void app_ble_link_activity(void) {
     s_ctx->last_activity_us = esp_timer_get_time();
+    app_ble_set_busy(true);
     if (s_ctx->itvl_req != APP_BLE_ITVL_FAST) {
         app_ble_request_itvl(true);
     }
@@ -179,8 +203,11 @@ static void app_ble_link_tick(void *arg) {
     if (s_ctx == NULL || s_ctx->conn_handle == BLE_HS_CONN_HANDLE_NONE) {
         return;
     }
-    if ((s_ctx->itvl_req == APP_BLE_ITVL_FAST) &&
-            ((esp_timer_get_time() - s_ctx->last_activity_us) > BLE_LINK_IDLE_US)) {
+    if ((esp_timer_get_time() - s_ctx->last_activity_us) <= BLE_LINK_IDLE_US) {
+        return;
+    }
+    app_ble_set_busy(false);
+    if (s_ctx->itvl_req == APP_BLE_ITVL_FAST) {
         app_ble_request_itvl(false);
     }
 }
@@ -974,6 +1001,7 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "disconnect; reason=%d", event->disconnect.reason);
         esp_timer_stop(s_ctx->idle_timer);
+        app_ble_set_busy(false);
         ble_spp_server_print_conn_desc(&event->disconnect.conn);
         s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_ctx->data_notify_enabled = false;
@@ -1186,6 +1214,13 @@ esp_err_t app_ble_init(void) {
         s_ctx = NULL;
         return err;
     }
+    s_ctx->busy_mutex = xSemaphoreCreateMutex();
+    if (s_ctx->busy_mutex == NULL) {
+        esp_timer_delete(s_ctx->idle_timer);
+        free(s_ctx);
+        s_ctx = NULL;
+        return ESP_ERR_NO_MEM;
+    }
 
     return ESP_OK;
 }
@@ -1284,6 +1319,7 @@ esp_err_t app_ble_stop(void) {
     }
 
     esp_timer_stop(s_ctx->idle_timer);
+    app_ble_set_busy(false);
     if (s_ctx->conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         ble_gap_terminate(s_ctx->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -1356,6 +1392,7 @@ esp_err_t app_ble_deinit(void) {
     }
 
     esp_timer_delete(s_ctx->idle_timer);
+    vSemaphoreDelete(s_ctx->busy_mutex);
     free(s_ctx);
     s_ctx = NULL;
     return ESP_OK;
@@ -1503,6 +1540,14 @@ esp_err_t app_ble_set_link_callback(app_ble_link_callback_t callback) {
         return ESP_ERR_INVALID_STATE;
     }
     s_ctx->link_callback = callback;
+    return ESP_OK;
+}
+
+esp_err_t app_ble_set_busy_callback(app_ble_busy_callback_t callback) {
+    if (s_ctx == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_ctx->busy_callback = callback;
     return ESP_OK;
 }
 
