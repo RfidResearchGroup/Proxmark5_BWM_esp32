@@ -17,6 +17,8 @@ typedef void (*app_ble_rx_callback_t)(uint8_t *data, uint16_t length);
 // Called from the NimBLE host task when a central connects (true) or the
 // connection ends (false), including a stop of the stack while connected.
 typedef void (*app_ble_link_callback_t)(bool connected);
+// Called when data starts moving (true) and once the link has idled or dropped (false).
+typedef void (*app_ble_busy_callback_t)(bool busy);
 
 esp_err_t app_ble_init(void);
 esp_err_t app_ble_deinit(void);
@@ -26,6 +28,7 @@ esp_err_t app_ble_stop(void);
 esp_err_t app_ble_send(uint8_t *data, size_t length);
 esp_err_t app_ble_set_rx_callback(app_ble_rx_callback_t callback);
 esp_err_t app_ble_set_link_callback(app_ble_link_callback_t callback);
+esp_err_t app_ble_set_busy_callback(app_ble_busy_callback_t callback);
 esp_err_t app_ble_get_state(uint8_t *state);
 
 esp_err_t app_ble_set_adv_mfg_data(uint8_t *data, size_t length);

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nimble/nimble_port.h"
@@ -49,6 +50,18 @@
 #define KEY_BLE_NOTIFY_RETRY_FAIL       "ble_ntf_fail"
 #define KEY_BLE_TX_POWER_ADV            "ble_txp_adv"
 #define KEY_BLE_TX_POWER_CONN           "ble_txp_conn"
+
+// Connection parameters we ask the host for (interval in 1.25 ms units). Idle adds
+// peripheral latency rather than a longer interval: Linux refuses a max above the one
+// the link was created with. Tradeoff: the first command after idle waits for the
+// switch back. Hosts refusing 7.5 ms (Apple: >= 15 ms) get the COMPAT range.
+#define BLE_ITVL_FAST                   6       // 7.5 ms
+#define BLE_ITVL_FAST_COMPAT_MIN        12      // 15 ms
+#define BLE_ITVL_FAST_COMPAT_MAX        24      // 30 ms
+#define BLE_LINK_IDLE_LATENCY           12      // events the BWM may skip while idle
+#define BLE_SUPERVISION_TIMEOUT         200     // 2 s (Apple minimum), in 10 ms units
+#define BLE_LINK_IDLE_US                (5 * 1000 * 1000)
+#define BLE_LINK_TICK_US                (1000 * 1000)
 
 
 typedef struct {
@@ -94,6 +107,21 @@ typedef struct {
     // TX power level
     uint8_t tx_power_level_for_advertising;
     uint8_t tx_power_level_for_connection;
+    // Connection parameters last requested from the host, and when data last moved.
+    enum {
+        APP_BLE_ITVL_NONE = 0,
+        APP_BLE_ITVL_FAST,
+        APP_BLE_ITVL_IDLE,
+    } itvl_req;
+    // The host refused BLE_ITVL_FAST on this connection; ask for the compatible range.
+    bool itvl_compat;
+    int64_t last_activity_us;
+    // Relaxes the interval once the link goes idle; runs only while connected.
+    esp_timer_handle_t idle_timer;
+    // Set via app_ble_set_busy_callback(); busy is changed under busy_mutex.
+    app_ble_busy_callback_t busy_callback;
+    bool busy;
+    SemaphoreHandle_t busy_mutex;
 } app_ble_ctx_t;
 
 static app_ble_ctx_t *s_ctx = NULL;
@@ -102,6 +130,87 @@ static bool s_adv_low_duty = true;
 // true once the fast phase expired without a connection
 static bool s_adv_slow = false;
 static const char *TAG = "ble_spp";
+
+/**
+ * @brief Asks the host for the fast or the idle connection parameters.
+ *
+ * @param fast true for no peripheral latency, false for the idle latency
+ */
+static void app_ble_request_itvl(bool fast) {
+    const uint16_t conn_handle = s_ctx->conn_handle;
+    if (conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    struct ble_gap_upd_params params = {
+        .itvl_min = BLE_ITVL_FAST,
+        .itvl_max = BLE_ITVL_FAST,
+        .latency = 0,
+        .supervision_timeout = BLE_SUPERVISION_TIMEOUT,
+    };
+    if (s_ctx->itvl_compat) {
+        params.itvl_min = BLE_ITVL_FAST_COMPAT_MIN;
+        params.itvl_max = BLE_ITVL_FAST_COMPAT_MAX;
+    }
+    if (fast == false) {
+        params.latency = BLE_LINK_IDLE_LATENCY;
+    }
+    const int rc = ble_gap_update_params(conn_handle, &params);
+    if (rc == 0) {
+        s_ctx->itvl_req = fast ? APP_BLE_ITVL_FAST : APP_BLE_ITVL_IDLE;
+    } else {
+        // Usually an update already in progress; the next activity or tick retries.
+        ESP_LOGD(TAG, "connection parameter update not sent: rc=%d", rc);
+    }
+}
+
+/**
+ * @brief Reports a busy link change to the busy callback.
+ *
+ * @param busy true while data moves
+ */
+static void app_ble_set_busy(bool busy) {
+    if (s_ctx->busy == busy) {
+        return;
+    }
+    xSemaphoreTake(s_ctx->busy_mutex, portMAX_DELAY);
+    if (s_ctx->busy != busy) {
+        s_ctx->busy = busy;
+        if (s_ctx->busy_callback) {
+            s_ctx->busy_callback(busy);
+        }
+    }
+    xSemaphoreGive(s_ctx->busy_mutex);
+}
+
+/**
+ * @brief Records that data moved on the link and speeds it up if it was relaxed.
+ */
+static void app_ble_link_activity(void) {
+    s_ctx->last_activity_us = esp_timer_get_time();
+    app_ble_set_busy(true);
+    if (s_ctx->itvl_req != APP_BLE_ITVL_FAST) {
+        app_ble_request_itvl(true);
+    }
+}
+
+/**
+ * @brief Periodic check (esp_timer task): relax the link once it is idle.
+ *
+ * @param arg Unused
+ */
+static void app_ble_link_tick(void *arg) {
+    (void)arg;
+    if (s_ctx == NULL || s_ctx->conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    if ((esp_timer_get_time() - s_ctx->last_activity_us) <= BLE_LINK_IDLE_US) {
+        return;
+    }
+    app_ble_set_busy(false);
+    if (s_ctx->itvl_req == APP_BLE_ITVL_FAST) {
+        app_ble_request_itvl(false);
+    }
+}
 
 
 /**
@@ -668,6 +777,7 @@ static int ble_svc_gatt_handler(uint16_t conn_handle, uint16_t attr_handle, stru
             }
             return BLE_ATT_ERR_UNLIKELY;
         }
+        app_ble_link_activity();
         // Invoke the user-registered RX callback to handle received data
         app_ble_rx_callback_t cb = s_ctx->rx_callback;
         if (cb != NULL) {
@@ -873,6 +983,12 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
             if (rc != 0) {
                 ESP_LOGW(TAG, "Set 2M PHY failed: rc=%d", rc);
             }
+
+            // The interval goes fast on the first data, not here: a request now would
+            // collide with the MTU/PHY procedures above.
+            s_ctx->itvl_req = APP_BLE_ITVL_NONE;
+            s_ctx->itvl_compat = false;
+            esp_timer_start_periodic(s_ctx->idle_timer, BLE_LINK_TICK_US);
         } else {
             s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
             s_ctx->data_notify_enabled = false;
@@ -884,6 +1000,8 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
 
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "disconnect; reason=%d", event->disconnect.reason);
+        esp_timer_stop(s_ctx->idle_timer);
+        app_ble_set_busy(false);
         ble_spp_server_print_conn_desc(&event->disconnect.conn);
         s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_ctx->data_notify_enabled = false;
@@ -968,6 +1086,11 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
 
     case BLE_GAP_EVENT_CONN_UPDATE:
         ESP_LOGI(TAG, "connection updated; status=%d", event->conn_update.status);
+        if ((event->conn_update.status != 0) && (s_ctx->itvl_req == APP_BLE_ITVL_FAST) && !s_ctx->itvl_compat) {
+            // Refused (Apple hosts allow >= 15 ms): the next activity asks for the compatible range.
+            s_ctx->itvl_compat = true;
+            s_ctx->itvl_req = APP_BLE_ITVL_NONE;
+        }
         rc = ble_gap_conn_find(event->conn_update.conn_handle, &desc);
         if (rc == 0) {
             ble_spp_server_print_conn_desc(&desc);
@@ -1081,6 +1204,24 @@ esp_err_t app_ble_init(void) {
         return err;
     }
 
+    const esp_timer_create_args_t idle_timer_args = {
+        .callback = app_ble_link_tick,
+        .name = "ble_link_idle",
+    };
+    err = esp_timer_create(&idle_timer_args, &s_ctx->idle_timer);
+    if (err != ESP_OK) {
+        free(s_ctx);
+        s_ctx = NULL;
+        return err;
+    }
+    s_ctx->busy_mutex = xSemaphoreCreateMutex();
+    if (s_ctx->busy_mutex == NULL) {
+        esp_timer_delete(s_ctx->idle_timer);
+        free(s_ctx);
+        s_ctx = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
     return ESP_OK;
 }
 
@@ -1177,6 +1318,8 @@ esp_err_t app_ble_stop(void) {
         ble_gap_adv_stop();
     }
 
+    esp_timer_stop(s_ctx->idle_timer);
+    app_ble_set_busy(false);
     if (s_ctx->conn_handle != BLE_HS_CONN_HANDLE_NONE) {
         ble_gap_terminate(s_ctx->conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         s_ctx->conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -1248,6 +1391,8 @@ esp_err_t app_ble_deinit(void) {
         }
     }
 
+    esp_timer_delete(s_ctx->idle_timer);
+    vSemaphoreDelete(s_ctx->busy_mutex);
     free(s_ctx);
     s_ctx = NULL;
     return ESP_OK;
@@ -1348,6 +1493,8 @@ esp_err_t app_ble_send(uint8_t *data, size_t length) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    app_ble_link_activity();
+
     // Packet segmentation loop
     const uint16_t att_mtu = ble_att_mtu(conn_handle);
     const size_t max_payload = (att_mtu > 3U) ? (size_t)(att_mtu - 3U) : 1U;
@@ -1393,6 +1540,14 @@ esp_err_t app_ble_set_link_callback(app_ble_link_callback_t callback) {
         return ESP_ERR_INVALID_STATE;
     }
     s_ctx->link_callback = callback;
+    return ESP_OK;
+}
+
+esp_err_t app_ble_set_busy_callback(app_ble_busy_callback_t callback) {
+    if (s_ctx == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_ctx->busy_callback = callback;
     return ESP_OK;
 }
 

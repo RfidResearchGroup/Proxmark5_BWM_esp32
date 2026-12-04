@@ -239,6 +239,10 @@ static void on_ble_link(bool connected) {
     }
 }
 
+static void on_ble_busy(bool busy) {
+    app_power_hold_link_busy(busy);
+}
+
 static void on_tcp_link(bool connected) {
     uint8_t v = connected ? 1 : 0;
     if (s_link_wifi != v) {
@@ -4000,6 +4004,7 @@ void app_main(void) {
     ESP_ERROR_CHECK_WITHOUT_ABORT(app_ble_init());
     ESP_ERROR_CHECK_WITHOUT_ABORT(app_ble_set_rx_callback(on_ble_forward_data_received));
     ESP_ERROR_CHECK_WITHOUT_ABORT(app_ble_set_link_callback(on_ble_link));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(app_ble_set_busy_callback(on_ble_busy));
     if (ble_enable) {
         ESP_ERROR_CHECK_WITHOUT_ABORT(app_ble_start()); // Final BLE module start
     } else {
