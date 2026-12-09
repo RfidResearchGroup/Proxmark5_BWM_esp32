@@ -39,4 +39,8 @@ esp_err_t app_power_hold_full_speed(bool hold);
 // Same, while BLE data moves: at 80 MHz pipelined BLE writes get lost.
 esp_err_t app_power_hold_link_busy(bool hold);
 
+// Same, on the host's request (APP_CMD_SET_SYS_FULL_SPEED_HOLD), e.g. while the
+// PM5 flashes itself through this module.
+esp_err_t app_power_hold_host(bool hold);
+
 #endif // APP_POWER_H

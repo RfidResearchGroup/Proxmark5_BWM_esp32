@@ -85,30 +85,44 @@ static bool system_ready = false;
 // loading config on boot (SCAN mode can only be started at runtime).
 static wifi_function_mode_t g_wifi_function_mode = WIFI_FUNCTION_MODE_WIFI_DISABLE;
 
-// OTA runs at full clock: released at OTA_END, or after this long without a
-// write (an aborted host never says so).
-#define OTA_POWER_HOLD_IDLE_US  (30 * 1000 * 1000)
-static esp_timer_handle_t s_ota_hold_timer = NULL;
+// A full-clock hold that releases itself after timeout_us unless set again
+// (a host that aborts or resets never sends the release).
+typedef struct {
+    esp_err_t (*set)(bool hold);
+    const char *name;
+    int64_t timeout_us;
+    esp_timer_handle_t timer;
+} timed_hold_t;
 
-static void ota_hold_expired(void *arg) {
-    (void)arg;
-    app_power_hold_full_speed(false);
+static void timed_hold_expired(void *arg) {
+    ((timed_hold_t *)arg)->set(false);
 }
 
-static void ota_power_hold(bool hold) {
-    if (s_ota_hold_timer == NULL) {
-        const esp_timer_create_args_t args = { .callback = ota_hold_expired, .name = "ota_hold" };
-        if (esp_timer_create(&args, &s_ota_hold_timer) != ESP_OK) {
-            s_ota_hold_timer = NULL;
+static esp_err_t timed_hold(timed_hold_t *h, bool hold) {
+    if (h->timer == NULL) {
+        const esp_timer_create_args_t args = { .callback = timed_hold_expired, .arg = h, .name = h->name };
+        if (esp_timer_create(&args, &h->timer) != ESP_OK) {
+            h->timer = NULL;
         }
     }
-    if (s_ota_hold_timer) {
-        (void)esp_timer_stop(s_ota_hold_timer);
+    if (h->timer) {
+        (void)esp_timer_stop(h->timer);
     }
-    app_power_hold_full_speed(hold);
-    if (hold && s_ota_hold_timer) {
-        (void)esp_timer_start_once(s_ota_hold_timer, OTA_POWER_HOLD_IDLE_US);
+    esp_err_t err = h->set(hold);
+    if (hold && h->timer) {
+        (void)esp_timer_start_once(h->timer, h->timeout_us);
     }
+    return err;
+}
+
+// OTA: released at OTA_END, or 30 s after the last write.
+static timed_hold_t s_ota_hold = { .set = app_power_hold_full_speed, .name = "ota_hold", .timeout_us = 30 * 1000 * 1000 };
+// APP_CMD_SET_SYS_FULL_SPEED_HOLD: the PM5 sets it before it resets into its
+// bootrom to flash, and its new OS releases it at boot. 300 s covers a slow flash.
+static timed_hold_t s_host_hold = { .set = app_power_hold_host, .name = "host_hold", .timeout_us = 300LL * 1000 * 1000 };
+
+static void ota_power_hold(bool hold) {
+    (void)timed_hold(&s_ota_hold, hold);
 }
 // Power-save switch as loaded from NVS for app_power_init(); the live state is
 // app_power_get_enabled(). Default on.
@@ -800,6 +814,20 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
         case APP_CMD_GET_SYS_POWER_SAVE: {
             uint8_t state = app_power_get_enabled() ? 1 : 0;
             app_uart_send_response(cmd, &state, sizeof(state));
+            break;
+        }
+
+        case APP_CMD_SET_SYS_FULL_SPEED_HOLD: {
+            if (length != 1 || p_data[0] > 1) {
+                uart_cmd_error_report(cmd, ESP_ERR_INVALID_ARG);
+                break;
+            }
+            esp_err_t err = timed_hold(&s_host_hold, p_data[0] != 0);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, &p_data[0], 1);
             break;
         }
 

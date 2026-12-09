@@ -33,8 +33,13 @@ static void hold_cpu_lock(bool hold) {
 
 static bool s_full_speed_hold = false;
 static bool s_link_busy_hold = false;
-// The holds change from the OTA, BLE and esp_timer tasks.
+static bool s_host_hold = false;
+// The holds and s_enabled change from the UART, BLE and esp_timer tasks.
 static SemaphoreHandle_t s_hold_mutex = NULL;
+
+static bool any_hold(void) {
+    return s_full_speed_hold || s_link_busy_hold || s_host_hold;
+}
 
 // DFS + light sleep on (save) or the always-on clock (!save)
 static esp_err_t apply_pm(bool save) {
@@ -60,15 +65,6 @@ static esp_err_t apply_pm(bool save) {
     return ESP_OK;
 }
 
-static esp_err_t apply(bool enabled) {
-    esp_err_t err = apply_pm(enabled && !s_full_speed_hold && !s_link_busy_hold);
-    if (err != ESP_OK) {
-        return err;
-    }
-    app_ble_set_adv_low_duty(enabled);
-    return ESP_OK;
-}
-
 esp_err_t app_power_init(bool enabled) {
     s_hold_mutex = xSemaphoreCreateMutex();
     if (s_hold_mutex == NULL) {
@@ -84,11 +80,19 @@ esp_err_t app_power_init(bool enabled) {
 }
 
 esp_err_t app_power_set_enabled(bool enabled) {
-    esp_err_t err = apply(enabled);
+    if (s_hold_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    xSemaphoreTake(s_hold_mutex, portMAX_DELAY);
+    esp_err_t err = apply_pm(enabled && !any_hold());
+    if (err == ESP_OK) {
+        s_enabled = enabled;
+    }
+    xSemaphoreGive(s_hold_mutex);
     if (err != ESP_OK) {
         return err;
     }
-    s_enabled = enabled;
+    app_ble_set_adv_low_duty(enabled);
     ESP_LOGI(TAG, "power save %s", enabled ? "on" : "off");
     return ESP_OK;
 }
@@ -106,7 +110,7 @@ static esp_err_t set_hold(bool *flag, bool hold) {
     esp_err_t err = ESP_OK;
     if (hold != *flag) {
         *flag = hold;
-        err = apply_pm(s_enabled && !s_full_speed_hold && !s_link_busy_hold);
+        err = apply_pm(s_enabled && !any_hold());
     }
     xSemaphoreGive(s_hold_mutex);
     return err;
@@ -118,4 +122,8 @@ esp_err_t app_power_hold_full_speed(bool hold) {
 
 esp_err_t app_power_hold_link_busy(bool hold) {
     return set_hold(&s_link_busy_hold, hold);
+}
+
+esp_err_t app_power_hold_host(bool hold) {
+    return set_hold(&s_host_hold, hold);
 }

@@ -47,6 +47,7 @@ typedef enum {
     APP_CMD_GET_SYS_HOST_VALUE                        ,    // Read a host setting: payload id(uint8); response present(uint8) + value(uint32 LE), present 0 = never set
     APP_CMD_GET_SYS_CHIP_INFO                         ,    // Chip/flash identity: model(u8) pkg(u8) revision(u16, MXX) features(u32) flash_id(u32 JEDEC) flash_size(u32)
     APP_CMD_GET_SYS_RUNTIME_STATS                     ,    // Uptime(u32 s) reset_reason(u8, esp_reset_reason_t) uart rx errors(4 x u16: fifo ovf, ring full, crc, timeout) count(u8) + count x {name_len(u8) name stack_free(u16 bytes)}
+    APP_CMD_SET_SYS_FULL_SPEED_HOLD                   ,    // Full clock despite power save (not persisted); payload uint8_t 0=release 1=hold, released on its own after 300 s; response = applied state
 
     // --- NOTE: OTA and reboot commands are critical for firmware download during development;
     //  do NOT change their codes (order). Add new OTA-related commands after these entries

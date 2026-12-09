@@ -411,6 +411,8 @@ never light-sleeps and advertises at NimBLE's fast default: the stock behaviour,
 kept for A/B power measurements and for troubleshooting the link. BLE controller
 modem sleep (`CONFIG_BT_LE_SLEEP_ENABLE`) is compile-time and stays on either way.
 
+**Full-clock holds.** Three holds override power save while set, each with its own trigger: an OTA in progress (`APP_CMD_OTA_BEGIN` until `APP_CMD_OTA_END` or 30 s without a write), a BLE link moving data (until it has been idle for 5 s or drops), and the host's `APP_CMD_SET_SYS_FULL_SPEED_HOLD` (section 9.2).
+
 > **Source**: `components/app_uart_cmd/app_cmd_uart.c` (`link_touch`, `link_idle_cb`, `link_preamble_scan`, `link_sleep_init`), `components/app_power/app_power.c`
 
 ---
@@ -1000,6 +1002,17 @@ A setting of the host (PM5) that has no storage of its own. The module keeps it 
 Tasks are looked up by name from a fixed list; tasks that do not exist are left out. On the ESP32-C2 a software restart reads as `ESP_RST_WDT`, so use the uptime to spot a restart.
 
 > **Source**: `main/main.c`
+
+#### 1025 - APP_CMD_SET_SYS_FULL_SPEED_HOLD - Hold the Full Clock
+
+| Direction | Format |
+|------|------|
+| Send | Payload = `uint8_t` (0 = release, 1 = hold) |
+| Response | Payload = `uint8_t` applied state |
+
+While held, the module runs as if power save were off (full clock, no light sleep), whatever `APP_CMD_SET_SYS_POWER_SAVE` says; the switch itself, its NVS value and advertising are untouched. Not persisted. The hold releases itself 300 s after the last hold request, so a host that resets without sending the release cannot leave it on. The PM5 sets it before it resets into its bootrom to flash, and its OS releases it at boot. Older module firmware answers with a command error (section 4.6).
+
+> **Source**: `main/main.c`, `components/app_power/app_power.c`
 
 ### 9.3 OTA and Reboot Commands (1800~)
 
