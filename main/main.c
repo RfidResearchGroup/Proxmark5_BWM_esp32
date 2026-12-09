@@ -3654,6 +3654,12 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
                 uart_cmd_error_report(cmd, err);
                 break;
             }
+            // NimBLE stores addresses LSB first; send MSB first like APP_CMD_GET_BLE_DEVICE_ADDR
+            for (int i = 0; i < BLE_DEV_ADDR_LEN / 2; i++) {
+                const uint8_t t = bonded_addr[i];
+                bonded_addr[i] = bonded_addr[BLE_DEV_ADDR_LEN - 1 - i];
+                bonded_addr[BLE_DEV_ADDR_LEN - 1 - i] = t;
+            }
             app_uart_send_response(cmd, bonded_addr, sizeof(bonded_addr));
             break;
         }
