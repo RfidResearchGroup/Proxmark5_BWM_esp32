@@ -948,10 +948,8 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
         ESP_LOGI(TAG, "connection %s; status=%d", event->connect.status == 0 ? "established" : "failed", event->connect.status);
         // Check whether the connection succeeded or failed
         if (event->connect.status == 0) {
-            // Cache connection handle; Notify is not enabled by default after connection
+            // NimBLE can report subscriptions before GAP CONNECT.
             s_ctx->conn_handle = event->connect.conn_handle;
-            s_ctx->data_notify_enabled = false;
-            s_ctx->battery_notify_enabled = false;
 
             if (s_ctx->link_callback) {
                 s_ctx->link_callback(true);
