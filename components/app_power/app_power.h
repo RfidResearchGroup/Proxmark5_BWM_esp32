@@ -18,7 +18,8 @@
 
 // CPU clock while power save is on. DFS only raises the clock while some lock is
 // held (BLE events, UART transfers, WiFi), so this bounds the active phases
-// rather than idle. 80 MHz keeps the 921600 baud link and BLE comfortably fed.
+// rather than idle. 80 MHz keeps the 921600 baud link fed; a busy BLE link
+// takes the full clock (app_power_hold_link_busy).
 #define APP_POWER_SAVE_CPU_MHZ      80
 
 // Create the locks and apply the initial state. Call before app_ble_start().
@@ -34,5 +35,8 @@ bool app_power_get_enabled(void);
 // itself and advertising are untouched. For OTA: under DFS + WiFi the UART drops
 // chunks.
 esp_err_t app_power_hold_full_speed(bool hold);
+
+// Same, while BLE data moves: at 80 MHz pipelined BLE writes get lost.
+esp_err_t app_power_hold_link_busy(bool hold);
 
 #endif // APP_POWER_H
