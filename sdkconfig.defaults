@@ -80,7 +80,9 @@ CONFIG_PM_RTOS_IDLE_OPT=n
 CONFIG_SPI_FLASH_ROM_IMPL=y
 # Ring buffer code in flash (IDF 5.x; 6.x default), ISR parts stay in IRAM.
 CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
-# One link, one bond.
-CONFIG_BT_NIMBLE_MAX_CCCDS=1
+# One link, one bond. A bond stores a CCCD per subscribed characteristic: Service
+# Changed (Apple subscribes on every bonded link), Battery Level and SPP. When the
+# store is full, the subscribe fails with a bogus ATT error 0x05/0x06.
+CONFIG_BT_NIMBLE_MAX_CCCDS=3
 CONFIG_BT_NIMBLE_GATT_MAX_PROCS=3
 CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT=15
