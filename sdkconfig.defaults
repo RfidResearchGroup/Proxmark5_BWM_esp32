@@ -86,3 +86,7 @@ CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
 CONFIG_BT_NIMBLE_MAX_CCCDS=3
 CONFIG_BT_NIMBLE_GATT_MAX_PROCS=3
 CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT=15
+# --- WebSocket forward server (app_ws_server) -----------------------------------
+# esp_http_server does the upgrade and framing. Builds without it (other defaults
+# files) get stubs: the WebSocket forward type then reports ESP_ERR_NOT_SUPPORTED.
+CONFIG_HTTPD_WS_SUPPORT=y
