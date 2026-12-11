@@ -257,8 +257,8 @@ typedef enum {
 
     /*
      * WebSocket server commands; codes start at 2700. Config commands need the
-     * WebSocket forward type to be active (like the TCP server's) and apply at the
-     * next start.
+     * WebSocket forward type to be active (like the TCP server's). Port and path
+     * apply at the next start; login on/off applies to the next client.
      */
 
     APP_CMD_GET_WS_SERVER_STATUS                = 2700,    // WS server: get status, uint8_t 0=stopped 1=listening 2=client connecting (not logged in) 3=client logged in
@@ -268,7 +268,7 @@ typedef enum {
     APP_CMD_GET_WS_SERVER_PORT                        ,    // WS server config: get listen port, uint16_t
     APP_CMD_SET_WS_SERVER_PATH                        ,    // WS server config: set URI path, string starting with '/', max 32 chars (default "/pm5")
     APP_CMD_GET_WS_SERVER_PATH                        ,    // WS server config: get URI path, string
-    APP_CMD_SET_WS_SERVER_AUTH_ENABLE                 ,    // WS server config: set login (HMAC-SHA256 challenge) on/off, uint8_t (default 1)
+    APP_CMD_SET_WS_SERVER_AUTH_ENABLE                 ,    // WS server config: set login (HMAC-SHA256 challenge) on/off, uint8_t (default 1); on fails while no key is set
     APP_CMD_GET_WS_SERVER_AUTH_ENABLE                 ,    // WS server config: get login on/off, uint8_t
     APP_CMD_SET_WS_SERVER_AUTH_KEY                    ,    // WS server config: set login key, 16..64 bytes. Write-only: there is no GET
     APP_CMD_GET_WS_SERVER_AUTH_KEY_SET                ,    // WS server config: whether a login key is set, uint8_t 0/1 (never the key itself)
