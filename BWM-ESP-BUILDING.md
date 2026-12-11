@@ -85,7 +85,11 @@ The application image you flash/OTA is:
 
 ```
 build/proxmark5_ble_wifi_module.bin
+build/proxmark5_ble_wifi_module.sha512.txt
 ```
+
+The build writes the `.sha512.txt` next to the image. `pm5 bwm upgrade` refuses an
+image without a matching one, so keep the two together when you copy the image.
 
 > This is the **app** image (starts with `0xE9`, ESP32-C2 `chip_id 0x000C`).
 > It is what OTA and `app_a`/`app_b` expect — **not** the combined/merged

@@ -117,6 +117,7 @@ jobs:
           cp dist/proxmark5_bwm_allinone.bin proxmark5_bwm_allinone.bin
 
           if [ -f build/proxmark5_ble_wifi_module.bin ]; then cp build/proxmark5_ble_wifi_module.bin dist/; fi
+          if [ -f build/proxmark5_ble_wifi_module.sha512.txt ]; then cp build/proxmark5_ble_wifi_module.sha512.txt dist/; fi
           if [ -f build/proxmark5_ble_wifi_module.elf ]; then cp build/proxmark5_ble_wifi_module.elf dist/; fi
           if [ -f build/proxmark5_ble_wifi_module.map ]; then cp build/proxmark5_ble_wifi_module.map dist/; fi
 
@@ -145,4 +146,5 @@ jobs:
           files: |
             ${{ steps.package.outputs.artifact_prefix }}.zip
             dist/proxmark5_ble_wifi_module.bin
+            dist/proxmark5_ble_wifi_module.sha512.txt
             dist/proxmark5_bwm_allinone.bin
