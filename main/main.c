@@ -279,8 +279,7 @@ static void ws_server_mdns_advertise(bool on) {
     uint16_t port = 0;
     uint8_t auth = 0;
     char path[APP_WS_SERVER_PATH_MAX_LEN + 1] = { 0 };
-    if (app_ws_server_get_port(&port) != ESP_OK ||
-        app_ws_server_get_path(path, sizeof(path)) != ESP_OK ||
+    if (app_ws_server_get_endpoint(&port, path, sizeof(path)) != ESP_OK ||
         app_ws_server_get_auth_enable(&auth) != ESP_OK) {
         return;
     }
@@ -3626,6 +3625,10 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
             if (err != ESP_OK) {
                 uart_cmd_error_report(cmd, err);
                 break;
+            }
+            uint8_t state = 0;
+            if (app_ws_server_get_state(&state) == ESP_OK && state != 0) {
+                ws_server_mdns_advertise(true);
             }
             app_uart_send_response(cmd, NULL, 0);
             break;

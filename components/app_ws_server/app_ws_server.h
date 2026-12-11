@@ -48,12 +48,16 @@ esp_err_t app_ws_server_set_link_callback(app_ws_server_link_callback_t callback
  */
 esp_err_t app_ws_server_get_state(uint8_t *state);
 
-// Settings are saved to NVS and apply at the next start
+// Port and path in use by the running server
+esp_err_t app_ws_server_get_endpoint(uint16_t *port, char *path, size_t size);
+
+// Settings are saved to NVS; port and path apply at the next start
 esp_err_t app_ws_server_set_port(uint16_t port);
 esp_err_t app_ws_server_get_port(uint16_t *port);
 // Must start with '/', at most APP_WS_SERVER_PATH_MAX_LEN characters
 esp_err_t app_ws_server_set_path(const char *path, size_t length);
 esp_err_t app_ws_server_get_path(char *path, size_t size);
+// ESP_ERR_INVALID_STATE when enabling without a key
 esp_err_t app_ws_server_set_auth_enable(uint8_t enable);
 esp_err_t app_ws_server_get_auth_enable(uint8_t *enable);
 // Write-only: there is deliberately no getter for the key

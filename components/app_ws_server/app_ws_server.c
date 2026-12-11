@@ -22,7 +22,8 @@
 
 /*
  * Design, matching app_tcp_server:
- * 1. Settings live in NVS, are loaded by init and apply at the next start
+ * 1. Settings live in NVS and are loaded by init. Port and path apply at the next
+ *    start; login on/off applies to the next client
  * 2. start/stop are driven by WiFi got-IP / disconnect and do not block for long
  * 3. One client at a time; a second one is refused with close code 1013
  * 4. Data moves only once the client has logged in (see app_ws_server.h)
@@ -77,9 +78,11 @@ typedef struct {
     app_ws_server_rx_callback_t rx_callback;
     app_ws_server_link_callback_t link_callback;
     uint16_t port;
+    uint16_t run_port;
     uint8_t auth_enable;
     uint8_t key_len;
     char path[APP_WS_SERVER_PATH_MAX_LEN + 1];
+    char run_path[APP_WS_SERVER_PATH_MAX_LEN + 1];
     uint8_t key[APP_WS_SERVER_KEY_MAX_LEN];
     uint8_t nonce[APP_WS_SERVER_NONCE_LEN];
     uint8_t rx_buffer[CONFIG_CMD_PAYLOAD_SIZE];
@@ -183,17 +186,23 @@ static esp_err_t ws_send_binary(httpd_req_t *req, const uint8_t *data, size_t le
 /**
  * @brief Auth deadline passed: close the client if it still has not logged in.
  * Runs in the esp_timer task; httpd_sess_trigger_close only queues work for the server.
+ * Reads hd under tx_lock, since esp_timer_stop() does not wait for a running callback.
  */
 static void auth_timeout_cb(void *arg) {
     (void)arg;
-    if (s_ctx == NULL || s_ctx->hd == NULL) {
+    if (s_ctx == NULL) {
+        return;
+    }
+    if (xSemaphoreTake(s_ctx->tx_lock, pdMS_TO_TICKS(20)) != pdTRUE) {
+        esp_timer_start_once(s_ctx->auth_timer, 100 * 1000);
         return;
     }
     int fd = s_ctx->auth_fd;
-    if (fd >= 0 && fd == s_ctx->client_fd && !s_ctx->authed) {
+    if (s_ctx->hd != NULL && fd >= 0 && fd == s_ctx->client_fd && !s_ctx->authed) {
         ESP_LOGW(TAG, "Client did not log in within %d ms", APP_WS_SERVER_AUTH_TIMEOUT_MS);
         httpd_sess_trigger_close(s_ctx->hd, fd);
     }
+    xSemaphoreGive(s_ctx->tx_lock);
 }
 
 static esp_err_t send_challenge(httpd_req_t *req) {
@@ -238,9 +247,18 @@ static esp_err_t check_auth_response(httpd_req_t *req, const uint8_t *data, size
  */
 static esp_err_t on_handshake(httpd_req_t *req) {
     int fd = httpd_req_to_sockfd(req);
+    if (httpd_ws_get_fd_info(req->handle, fd) != HTTPD_WS_CLIENT_WEBSOCKET) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "WebSocket only");
+        return ESP_FAIL;
+    }
     if (s_ctx->client_fd >= 0) {
         ESP_LOGW(TAG, "Refusing a second client");
         return ws_close(req, WS_CLOSE_TRY_LATER);
+    }
+
+    if (s_ctx->auth_enable && s_ctx->key_len == 0) {
+        ESP_LOGE(TAG, "Authentication is on but no key is set; refusing client");
+        return ws_close(req, WS_CLOSE_POLICY);
     }
 
     s_ctx->client_fd = fd;
@@ -361,9 +379,14 @@ static esp_err_t on_sess_open(httpd_handle_t hd, int sockfd) {
  */
 static void on_sess_close(httpd_handle_t hd, int sockfd) {
     (void)hd;
-    if (s_ctx != NULL && sockfd == s_ctx->client_fd) {
-        ESP_LOGI(TAG, "Client disconnected (fd %d)", sockfd);
-        client_clear();
+    if (s_ctx != NULL) {
+        // app_ws_server_send() may hold this fd; lwIP reuses the number after close()
+        xSemaphoreTake(s_ctx->tx_lock, portMAX_DELAY);
+        if (sockfd == s_ctx->client_fd) {
+            ESP_LOGI(TAG, "Client disconnected (fd %d)", sockfd);
+            client_clear();
+        }
+        xSemaphoreGive(s_ctx->tx_lock);
     }
     close(sockfd);
 }
@@ -466,7 +489,7 @@ esp_err_t app_ws_server_start(void) {
     config.server_port = s_ctx->port;
     config.ctrl_port = s_ctx->port + 32768; // the server's internal UDP control socket; keep it off the default
     config.stack_size = HTTPD_STACK_SIZE;
-    config.max_open_sockets = 2;  // one client, plus one slot to refuse a second cleanly
+    config.max_open_sockets = 3;  // client, a refused second, an idle browser preconnect
     config.max_uri_handlers = 1;
     config.max_resp_headers = 2;
     config.backlog_conn = 1;
@@ -476,6 +499,9 @@ esp_err_t app_ws_server_start(void) {
     config.open_fn = on_sess_open;
     config.close_fn = on_sess_close;
 
+    s_ctx->run_port = s_ctx->port;
+    strcpy(s_ctx->run_path, s_ctx->path);
+
     esp_err_t err = httpd_start(&s_ctx->hd, &config);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
@@ -484,7 +510,7 @@ esp_err_t app_ws_server_start(void) {
     }
 
     const httpd_uri_t uri = {
-        .uri = s_ctx->path,
+        .uri = s_ctx->run_path,
         .method = HTTP_GET,
         .handler = ws_handler,
         .is_websocket = true,
@@ -492,13 +518,13 @@ esp_err_t app_ws_server_start(void) {
     };
     err = httpd_register_uri_handler(s_ctx->hd, &uri);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Register %s failed: %s", s_ctx->path, esp_err_to_name(err));
+        ESP_LOGE(TAG, "Register %s failed: %s", s_ctx->run_path, esp_err_to_name(err));
         httpd_stop(s_ctx->hd);
         s_ctx->hd = NULL;
         return err;
     }
 
-    ESP_LOGI(TAG, "Listening on port %u, path %s", s_ctx->port, s_ctx->path);
+    ESP_LOGI(TAG, "Listening on port %u, path %s", s_ctx->run_port, s_ctx->run_path);
     return ESP_OK;
 }
 
@@ -580,6 +606,15 @@ esp_err_t app_ws_server_get_state(uint8_t *state) {
     return ESP_OK;
 }
 
+esp_err_t app_ws_server_get_endpoint(uint16_t *port, char *path, size_t size) {
+    if (s_ctx == NULL || port == NULL || path == NULL || size == 0 || s_ctx->hd == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    *port = s_ctx->run_port;
+    strlcpy(path, s_ctx->run_path, size);
+    return ESP_OK;
+}
+
 esp_err_t app_ws_server_set_port(uint16_t port) {
     if (s_ctx == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -620,8 +655,7 @@ esp_err_t app_ws_server_set_path(const char *path, size_t length) {
     esp_err_t err = app_nvs_rw_write(NAMESPACE_WS_SERVER, (app_nvs_rw_write_item_t[]) {
         { .key = KEY_WS_PATH, .type = APP_NVS_RW_TYPE_STR, .data = buf, .length = length + 1 }
     }, 1);
-    if (err == ESP_OK && s_ctx->hd == NULL) {
-        // While running the server matches on this buffer: the new path applies at the next start
+    if (err == ESP_OK) {
         strcpy(s_ctx->path, buf);
     }
     return err;
@@ -641,6 +675,9 @@ esp_err_t app_ws_server_set_auth_enable(uint8_t enable) {
     }
     if (enable > 1) {
         return ESP_ERR_INVALID_ARG;
+    }
+    if (enable && s_ctx->key_len == 0) {
+        return ESP_ERR_INVALID_STATE;
     }
     s_ctx->auth_enable = enable;
     return app_nvs_rw_write(NAMESPACE_WS_SERVER, (app_nvs_rw_write_item_t[]) {
@@ -691,6 +728,7 @@ esp_err_t app_ws_server_send(uint8_t *data, size_t length) { (void)data; (void)l
 esp_err_t app_ws_server_set_rx_callback(app_ws_server_rx_callback_t cb) { (void)cb; return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t app_ws_server_set_link_callback(app_ws_server_link_callback_t cb) { (void)cb; return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t app_ws_server_get_state(uint8_t *state) { (void)state; return ESP_ERR_NOT_SUPPORTED; }
+esp_err_t app_ws_server_get_endpoint(uint16_t *port, char *path, size_t size) { (void)port; (void)path; (void)size; return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t app_ws_server_set_port(uint16_t port) { (void)port; return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t app_ws_server_get_port(uint16_t *port) { (void)port; return ESP_ERR_NOT_SUPPORTED; }
 esp_err_t app_ws_server_set_path(const char *path, size_t length) { (void)path; (void)length; return ESP_ERR_NOT_SUPPORTED; }

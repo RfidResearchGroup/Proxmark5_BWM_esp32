@@ -1585,9 +1585,10 @@ enable(u8/1B) + keep_idle(i32/4B LE) + keep_interval(i32/4B LE) + keep_count(i32
 The WebSocket server carries the same byte stream as the TCP server, in binary
 frames, for browser and app clients. It is the `WIFI_FORWARD_WS_SERVER` (5)
 forward type: select it with `APP_CMD_SET_TO_WIFI_FORWARD_MODE`, after which the
-commands below work. Settings are saved and apply at the next start. Default
-endpoint: `ws://<module-ip>:81/pm5`, advertised over mDNS as `_pm5-ws._tcp` with
-TXT records `path` and `auth`.
+commands below work. Settings are saved. Port and path apply at the next start
+(their GET commands return the saved value); login on/off applies to the next
+client. Default endpoint: `ws://<module-ip>:81/pm5`, advertised over mDNS as
+`_pm5-ws._tcp` with TXT records `path` and `auth`.
 
 | Command Code | Name | Payload |
 |--------|------|---------|
@@ -1598,7 +1599,7 @@ TXT records `path` and `auth`.
 | 2704 | `GET_WS_SERVER_PORT` | (empty) -> `uint16_t` port (LE) |
 | 2705 | `SET_WS_SERVER_PATH` | string starting with `/`, max 32 chars, default `/pm5` |
 | 2706 | `GET_WS_SERVER_PATH` | (empty) -> string |
-| 2707 | `SET_WS_SERVER_AUTH_ENABLE` | `uint8_t` 0/1, default 1 |
+| 2707 | `SET_WS_SERVER_AUTH_ENABLE` | `uint8_t` 0/1, default 1; turning it on fails with `ESP_ERR_INVALID_STATE` while no key is set |
 | 2708 | `GET_WS_SERVER_AUTH_ENABLE` | (empty) -> `uint8_t` |
 | 2709 | `SET_WS_SERVER_AUTH_KEY` | 16..64 key bytes. Write-only: no command reads it back |
 | 2710 | `GET_WS_SERVER_AUTH_KEY_SET` | (empty) -> `uint8_t` 1 if a key is set |
@@ -1615,7 +1616,8 @@ server -> client  "PM5K"                             then data flows both ways
 
 A wrong answer closes with code 1008, no answer within 5 s closes the link, a text
 frame closes with 1003, a frame over `max_frame` (the UART payload size) closes with
-1009, and a second client while one is connected is refused with 1013. The link
+1009, and a second client while one is connected is refused with 1013. A plain
+HTTP request to the path (no WebSocket upgrade) gets `400` and is closed. The link
 state broadcast (`APP_BROADCAST_LINK_STATE`, WiFi byte) reports 1 only once a
 client has logged in.
 
@@ -1636,7 +1638,9 @@ ws.onmessage = async (ev) => {          // first message: the challenge
 **Limits.** Traffic is not encrypted (`ws://`): the login keeps others from using
 the link, not from reading it on the WiFi network. A page served over `https://`
 cannot open a `ws://` link (browser mixed-content rule); open the page from a local
-file or plain `http://`, or use a native app.
+file or plain `http://`, or use a native app. The server keeps three sockets open
+at most. A connection that is opened but never sends a request holds one until
+it closes, so a few such connections on the LAN can lock the client out.
 
 ### 9.12 BLE Commands (4000~)
 
