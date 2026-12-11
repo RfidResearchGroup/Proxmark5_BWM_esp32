@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PM5 over WebSocket</title>
+<style>
+:root {
+  --bg: #f4f5f7; --card: #fff; --fg: #1d2330; --muted: #667085; --line: #e3e6ec;
+  --accent: #2563eb; --ok: #15803d; --bad: #b42318; --trace: #2563eb; --grid: #eef0f4;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0f1218; --card: #171b23; --fg: #e6e9ef; --muted: #98a2b3; --line: #2a303b;
+          --accent: #6ea8fe; --ok: #4ade80; --bad: #f87171; --trace: #6ea8fe; --grid: #1f242e; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); }
+main { max-width: 860px; margin: 0 auto; padding: 16px; display: grid; gap: 14px; }
+h1 { font-size: 20px; margin: 4px 0 0; }
+h1 small { font-weight: 400; color: var(--muted); font-size: 14px; margin-left: 6px; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; }
+label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+input, select, button { font: inherit; color: inherit; }
+input[type=text], input[type=password], select {
+  width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg);
+}
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+@media (max-width: 560px) { .row { grid-template-columns: 1fr; } }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
+button { padding: 8px 16px; border-radius: 7px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; }
+button.secondary { background: transparent; color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+.check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); margin: 0; }
+.status { font-size: 14px; }
+.status.ok { color: var(--ok); } .status.bad { color: var(--bad); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; }
+dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+progress { width: 160px; height: 8px; }
+canvas { width: 100%; display: block; border: 1px solid var(--line); border-radius: 7px; background: var(--card); }
+#overview { height: 70px; cursor: crosshair; margin-top: 12px; }
+#detail { height: 200px; margin-top: 8px; }
+.hint { font-size: 13px; color: var(--muted); margin: 6px 0 0; }
+.result { margin-top: 14px; padding: 12px 14px; border-radius: 8px; background: var(--bg); }
+.result .id { font-size: 26px; letter-spacing: .04em; }
+.result .sub { font-size: 13px; color: var(--muted); }
+#log { max-height: 180px; overflow: auto; font-size: 12px; margin: 0; white-space: pre-wrap; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>PM5 over WebSocket <small>LF read in the browser</small></h1>
+
+  <section>
+    <h2>Connection</h2>
+    <div class="row">
+      <div><label for="url">Module URL</label><input id="url" type="text" class="mono" value="ws://proxmark5.local:81/pm5" spellcheck="false"></div>
+      <div><label for="key">Login key (hex, empty if login is off)</label><input id="key" type="password" class="mono" autocomplete="off" spellcheck="false"></div>
+    </div>
+    <div class="actions">
+      <button id="connect">Connect</button>
+      <label class="check"><input id="remember" type="checkbox"> Remember the key in this browser</label>
+      <span id="status" class="status">Not connected</span>
+    </div>
+  </section>
+
+  <section id="device" hidden>
+    <h2>Device</h2>
+    <dl>
+      <dt>Firmware</dt><dd id="fw" class="mono">-</dd>
+      <dt>Battery</dt><dd id="batt">-</dd>
+      <dt>Round trip</dt><dd id="rtt">-</dd>
+    </dl>
+  </section>
+
+  <section id="lf" hidden>
+    <h2>LF read</h2>
+    <div class="row">
+      <div><label for="samples">Samples</label>
+        <select id="samples">
+          <option value="20000">20,000 (fast)</option>
+          <option value="60000" selected>60,000</option>
+          <option value="0">Full buffer</option>
+        </select>
+      </div>
+      <div style="align-self: end"><span class="hint">Hold a 125 kHz tag (EM410x) on the antenna, then read.</span></div>
+    </div>
+    <div class="actions">
+      <button id="read">Read LF</button>
+      <progress id="prog" max="1" value="0" hidden></progress>
+      <span id="lfstat" class="status"></span>
+    </div>
+    <canvas id="overview"></canvas>
+    <canvas id="detail"></canvas>
+    <p class="hint">Tap the overview to move the zoomed view; the zoomed view scales to the signal.</p>
+    <div class="result" id="result" hidden></div>
+  </section>
+
+  <section>
+    <h2>Log</h2>
+    <pre id="log"></pre>
+  </section>
+</main>
+
+<script>
+"use strict";
+const CMD = {
+  DEBUG_PRINT_STRING: 0x0100, VERSION: 0x0107, PING: 0x0109, WTX: 0x0116,
+  LF_ACQ_RAW_ADC: 0x0205, DOWNLOAD_BIGBUF: 0x0207, DOWNLOADED_BIGBUF: 0x0208,
+  LF_SAMPLING_GET_CONFIG: 0x0228, PM5_BWM_GET_BATTERY: 0x0184,
+};
+const CLOSE_REASONS = {
+  1000: "closed", 1005: "closed", 1001: "module going away", 1003: "text frame refused",
+  1006: "connection lost", 1008: "wrong key, or login required",
+  1009: "frame too large", 1011: "module error (out of memory?)",
+  1013: "another client is connected",
+};
+const $ = (s) => document.querySelector(s);
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  const el = $("#log");
+  el.textContent += `${t}  ${msg}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+
+function hexToBytes(hex) {
+  const h = hex.replace(/[\s:]/g, "");
+  if (!/^([0-9a-fA-F]{2})*$/.test(h)) throw new Error("the key must be hex");
+  return Uint8Array.from(h.match(/../g) || [], (b) => parseInt(b, 16));
+}
+
+// fallback for pages that are not a secure context (http:// from a phone), where crypto.subtle is missing
+function sha256(msg) {
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+  const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const len = msg.length, total = Math.ceil((len + 9) / 64) * 64;
+  const m = new Uint8Array(total);
+  m.set(msg);
+  m[len] = 0x80;
+  const dv = new DataView(m.buffer);
+  dv.setUint32(total - 4, len * 8, false);
+  dv.setUint32(total - 8, Math.floor(len / 0x20000000), false);
+  const W = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let o = 0; o < total; o += 64) {
+    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(o + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + W[i]) >>> 0;
+      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0] += a; H[1] += b; H[2] += c; H[3] += d; H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+  }
+  const out = new Uint8Array(32);
+  const ov = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) ov.setUint32(i * 4, H[i], false);
+  return out;
+}
+
+function hmacSha256Js(key, msg) {
+  let k = key.length > 64 ? sha256(key) : key;
+  const pad = (x) => { const p = new Uint8Array(64).fill(x); for (let i = 0; i < k.length; i++) p[i] ^= k[i]; return p; };
+  const join = (a, b) => { const r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return r; };
+  return sha256(join(pad(0x5c), sha256(join(pad(0x36), msg))));
+}
+
+async function hmacSha256(key, msg) {
+  if (window.crypto && crypto.subtle) {
+    const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    return new Uint8Array(await crypto.subtle.sign("HMAC", k, msg));
+  }
+  return hmacSha256Js(key, msg);
+}
+
+class Pm3Link {
+  constructor() {
+    this.ws = null;
+    this.buf = new Uint8Array(1 << 16);
+    this.head = 0;
+    this.tail = 0;
+    this.waiters = [];
+    this.onclose = null;
+  }
+
+  async connect(url, key) {
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+    const inbox = [];
+    let notify = null;
+    ws.onmessage = (ev) => { inbox.push(ev.data); if (notify) notify(); };
+    const closed = new Promise((_, reject) => {
+      ws.onclose = (ev) => {
+        const why = CLOSE_REASONS[ev.code] || "closed";
+        reject(new Error(`${why} (${ev.code})`));
+        this.failAll(new Error(`link ${why} (${ev.code})`));
+        if (this.onclose) this.onclose(ev.code, why);
+      };
+    });
+    closed.catch(() => {});
+    const next = (ms) => Promise.race([closed, new Promise((resolve, reject) => {
+      const take = () => { notify = null; clearTimeout(timer); resolve(inbox.shift()); };
+      const timer = setTimeout(() => { notify = null; reject(new Error("timeout")); }, ms);
+      if (inbox.length) take(); else notify = take;
+    })]);
+
+    await Promise.race([closed, new Promise((resolve) => { ws.onopen = resolve; })]);
+    let first = null;
+    try { first = await next(key.length ? 5000 : 400); } catch (e) { if (key.length || e.message !== "timeout") throw e; }
+    const isChallenge = first instanceof ArrayBuffer && first.byteLength >= 23 &&
+      new TextDecoder().decode(new Uint8Array(first, 0, 4)) === "PM5A";
+    if (isChallenge) {
+      if (!key.length) throw new Error("the module requires a login key");
+      const nonce = new Uint8Array(first, 5, 16);
+      ws.send(await hmacSha256(key, nonce));
+      const ok = await next(5000);
+      if (!(ok instanceof ArrayBuffer) || new TextDecoder().decode(ok) !== "PM5K") throw new Error("login not confirmed");
+      log(`logged in (HMAC-SHA256, ${window.crypto && crypto.subtle ? "WebCrypto" : "built-in"})`);
+    } else if (first) {
+      this.feed(first);
+    }
+    ws.onmessage = (ev) => { if (ev.data instanceof ArrayBuffer) this.feed(ev.data); };
+    for (const m of inbox) if (m instanceof ArrayBuffer) this.feed(m);
+  }
+
+  close() { if (this.ws) this.ws.close(1000); }
+
+  send(cmd, data = new Uint8Array(0)) {
+    const f = new Uint8Array(10 + data.length);
+    const dv = new DataView(f.buffer);
+    dv.setUint32(0, 0x61334d50, true);
+    dv.setUint16(4, data.length | 0x8000, true);
+    dv.setUint16(6, cmd, true);
+    f.set(data, 8);
+    dv.setUint16(8 + data.length, 0x3361, true);
+    this.ws.send(f);
+  }
+
+  feed(ab) {
+    const chunk = new Uint8Array(ab);
+    if (this.tail + chunk.length > this.buf.length) {
+      const live = this.buf.subarray(this.head, this.tail);
+      const size = Math.max(this.buf.length, (live.length + chunk.length) * 2);
+      const nb = new Uint8Array(size);
+      nb.set(live);
+      this.buf = nb;
+      this.tail = live.length;
+      this.head = 0;
+    }
+    this.buf.set(chunk, this.tail);
+    this.tail += chunk.length;
+    this.parse();
+  }
+
+  parse() {
+    const b = this.buf;
+    while (this.tail - this.head >= 12) {
+      if (!(b[this.head] === 0x50 && b[this.head + 1] === 0x4d && b[this.head + 2] === 0x33 && b[this.head + 3] === 0x62)) {
+        let i = this.head + 1;
+        while (i + 3 < this.tail && !(b[i] === 0x50 && b[i + 1] === 0x4d && b[i + 2] === 0x33 && b[i + 3] === 0x62)) i++;
+        this.head = i;
+        continue;
+      }
+      const dv = new DataView(b.buffer, b.byteOffset + this.head);
+      const len = dv.getUint16(4, true) & 0x7fff;
+      if (this.tail - this.head < 12 + len) break;
+      const frame = {
+        status: dv.getInt8(6), cmd: dv.getUint16(8, true),
+        data: b.slice(this.head + 10, this.head + 10 + len),
+      };
+      this.head += 12 + len;
+      this.dispatch(frame);
+    }
+    if (this.head === this.tail) { this.head = 0; this.tail = 0; }
+  }
+
+  dispatch(f) {
+    if (f.cmd === CMD.WTX) {
+      const extra = f.data.length >= 2 ? new DataView(f.data.buffer).getUint16(0, true) : 0;
+      for (const w of this.waiters) w.arm(extra);
+      return;
+    }
+    if (f.cmd === CMD.DEBUG_PRINT_STRING) {
+      log("device: " + new TextDecoder().decode(f.data.subarray(2)).replace(/\x1b\[[0-9;]*m/g, ""));
+      return;
+    }
+    for (const w of [...this.waiters]) if (w.take(f)) return;
+  }
+
+  // resolves with the first frame for which take(f) returns a value; the timer restarts on progress
+  wait(timeoutMs, take) {
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      const w = {
+        arm: (extra = 0) => {
+          clearTimeout(timer);
+          timer = setTimeout(() => { this.drop(w); reject(new Error("timeout")); }, timeoutMs + extra);
+        },
+        take: (f) => {
+          const r = take(f, () => w.arm());
+          if (r === undefined) return false;
+          clearTimeout(timer);
+          this.drop(w);
+          resolve(r);
+          return true;
+        },
+        fail: (e) => { clearTimeout(timer); reject(e); },
+      };
+      this.waiters.push(w);
+      w.arm();
+    });
+  }
+
+  drop(w) { this.waiters = this.waiters.filter((x) => x !== w); }
+  failAll(e) { const ws = this.waiters; this.waiters = []; for (const w of ws) w.fail(e); }
+
+  async call(cmd, data, timeoutMs = 3000) {
+    const p = this.wait(timeoutMs, (f) => (f.cmd === cmd ? f : undefined));
+    this.send(cmd, data);
+    const f = await p;
+    if (f.status < 0) throw new Error(`command 0x${cmd.toString(16)} failed (status ${f.status})`);
+    return f;
+  }
+
+  async download(bytes, onProgress) {
+    const out = new Uint8Array(bytes);
+    let got = 0;
+    const p = this.wait(10000, (f, progress) => {
+      if (f.cmd === CMD.DOWNLOADED_BIGBUF) {
+        const off = new DataView(f.data.buffer).getUint32(0, true);
+        const part = f.data.subarray(4);
+        if (off + part.length <= bytes) out.set(part, off);
+        got += part.length;
+        onProgress(got / bytes);
+        progress();
+        return undefined;
+      }
+      return f.cmd === CMD.DOWNLOAD_BIGBUF ? f : undefined;
+    });
+    const req = new Uint8Array(8);
+    new DataView(req.buffer).setUint32(4, bytes, true);
+    this.send(CMD.DOWNLOAD_BIGBUF, req);
+    await p;
+    if (got < bytes) throw new Error(`download incomplete: ${got} of ${bytes} bytes`);
+    return out;
+  }
+}
+
+function decodeEM410x(s) {
+  if (s.length < 2000) return null;
+  // Manchester averages out over each bit, so a moving average removes baseline drift
+  const W = 256, start = 500;
+  const pre = new Float64Array(s.length + 1);
+  for (let i = 0; i < s.length; i++) pre[i + 1] = pre[i] + s[i];
+  const d = new Float32Array(s.length - start);
+  for (let i = start; i < s.length; i++) {
+    const a = Math.max(0, i - W / 2), b = Math.min(s.length, i + W / 2);
+    d[i - start] = s[i] - (pre[b] - pre[a]) / (b - a);
+  }
+  const sorted = Array.from(d).sort((x, y) => x - y);
+  const lo = sorted[Math.floor(sorted.length * 0.05)], hi = sorted[Math.floor(sorted.length * 0.95)];
+  if (hi - lo < 8) return null;
+  const mid = (hi + lo) / 2, hyst = (hi - lo) * 0.15;
+  const runs = [];
+  let level = d[0] > mid ? 1 : 0, len = 0;
+  for (const v of d) {
+    if (level === 0 && v > mid + hyst) { runs.push([0, len]); level = 1; len = 0; }
+    else if (level === 1 && v < mid - hyst) { runs.push([1, len]); level = 0; len = 0; }
+    len++;
+  }
+  runs.push([level, len]);
+
+  for (const clock of [64, 32, 50, 40, 16, 128]) {
+    const half = clock / 2;
+    const segments = [[]];
+    for (const [lvl, n] of runs) {
+      const k = Math.round(n / half);
+      if ((k === 1 || k === 2) && Math.abs(n - k * half) <= half * 0.4) {
+        for (let j = 0; j < k; j++) segments[segments.length - 1].push(lvl);
+      } else if (segments[segments.length - 1].length) {
+        segments.push([]);
+      }
+    }
+    for (const halves of segments) {
+      if (halves.length < 140) continue;
+      for (const shift of [0, 1]) {
+        const bits = [];
+        for (let i = shift; i + 1 < halves.length; i += 2) {
+          if (halves[i] === halves[i + 1]) break;
+          bits.push(halves[i]);
+        }
+        for (const invert of [0, 1]) {
+          const id = findEM410xFrame(invert ? bits.map((b) => 1 - b) : bits);
+          if (id) return { id, clock };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// a tag repeats its 64-bit frame, so a match must be followed by the same frame
+function findEM410xFrame(bits) {
+  for (let i = 0; i + 128 <= bits.length; i++) {
+    const id = em410xAt(bits, i);
+    if (id && em410xAt(bits, i + 64) === id) return id;
+  }
+  return null;
+}
+
+function em410xAt(bits, i) {
+  if (i + 64 > bits.length) return null;
+  for (let j = 0; j < 9; j++) if (bits[i + j] !== 1) return null;
+  if (bits[i + 63] !== 0) return null;
+  const nibbles = [];
+  const col = [0, 0, 0, 0];
+  for (let r = 0; r < 10; r++) {
+    const o = i + 9 + r * 5;
+    let v = 0, par = 0;
+    for (let c = 0; c < 4; c++) { v = (v << 1) | bits[o + c]; par ^= bits[o + c]; col[c] ^= bits[o + c]; }
+    if (par !== bits[o + 4]) return null;
+    nibbles.push(v);
+  }
+  for (let c = 0; c < 4; c++) if (col[c] !== bits[i + 59 + c]) return null;
+  return nibbles.map((n) => n.toString(16).toUpperCase()).join("");
+}
+
+const view = { samples: null, center: 0, width: 1024 };
+
+function setupCanvas(c) {
+  const r = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  c.width = Math.round(w * r);
+  c.height = Math.round(h * r);
+  const ctx = c.getContext("2d");
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+  return { ctx, w, h };
+}
+
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function drawTrace(canvas, s, from, to, marker, autoscale) {
+  const { ctx, w, h } = setupCanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = cssVar("--grid");
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
+  ctx.stroke();
+  if (!s || to <= from) return;
+  let lo = 0, hi = 255;
+  if (autoscale) {
+    lo = 255; hi = 0;
+    for (let i = from; i < to; i++) { if (s[i] < lo) lo = s[i]; if (s[i] > hi) hi = s[i]; }
+    const pad = Math.max(4, (hi - lo) * 0.1);
+    lo -= pad; hi += pad;
+  }
+  const y = (v) => h - 4 - ((v - lo) / (hi - lo)) * (h - 8);
+  const span = to - from;
+  ctx.strokeStyle = cssVar("--trace");
+  ctx.beginPath();
+  if (span <= w * 2) {
+    for (let i = from; i < to; i++) {
+      const x = ((i - from) / span) * w;
+      if (i === from) ctx.moveTo(x, y(s[i])); else ctx.lineTo(x, y(s[i]));
+    }
+  } else {
+    for (let x = 0; x < w; x++) {
+      const a = from + Math.floor((x / w) * span), b = from + Math.floor(((x + 1) / w) * span);
+      let mn = 255, mx = 0;
+      for (let i = a; i < Math.max(b, a + 1); i++) { if (s[i] < mn) mn = s[i]; if (s[i] > mx) mx = s[i]; }
+      if (x === 0) ctx.moveTo(x + 0.5, y(mx)); else ctx.lineTo(x + 0.5, y(mx));
+      ctx.lineTo(x + 0.5, y(mn));
+    }
+  }
+  ctx.stroke();
+  if (marker) {
+    ctx.fillStyle = cssVar("--accent") + "33";
+    const x0 = ((marker[0] - from) / span) * w, x1 = ((marker[1] - from) / span) * w;
+    ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+  }
+}
+
+function redraw() {
+  const s = view.samples;
+  const n = s ? s.length : 0;
+  const half = Math.min(view.width, n) / 2;
+  const c = Math.min(Math.max(view.center, half), n - half);
+  drawTrace($("#overview"), s, 0, n, s ? [c - half, c + half] : null);
+  drawTrace($("#detail"), s, Math.max(0, Math.floor(c - half)), Math.min(n, Math.ceil(c + half)), null, true);
+}
+
+const link = new Pm3Link();
+let connected = false;
+
+function setStatus(el, text, cls = "") { el.textContent = text; el.className = "status " + cls; }
+
+async function connect() {
+  const url = $("#url").value.trim();
+  let key;
+  try { key = hexToBytes($("#key").value); } catch (e) { setStatus($("#status"), e.message, "bad"); return; }
+  if ($("#remember").checked) localStorage.setItem("pm5ws", JSON.stringify({ url, key: $("#key").value.trim() }));
+  else localStorage.removeItem("pm5ws");
+  $("#connect").disabled = true;
+  setStatus($("#status"), "Connecting...");
+  link.onclose = (code, why) => {
+    connected = false;
+    const normal = code === 1000 || code === 1005;
+    setStatus($("#status"), normal ? "Disconnected" : `Disconnected: ${why} (${code})`, normal ? "" : "bad");
+    log(`closed: ${why} (${code})`);
+    $("#connect").textContent = "Connect";
+    $("#connect").disabled = false;
+    $("#read").disabled = true;
+  };
+  try {
+    await link.connect(url, key);
+    connected = true;
+    setStatus($("#status"), "Connected", "ok");
+    log(`connected to ${url}`);
+    $("#connect").textContent = "Disconnect";
+    $("#connect").disabled = false;
+    $("#device").hidden = false;
+    $("#lf").hidden = false;
+    $("#read").disabled = false;
+    redraw();
+    await loadDevice();
+  } catch (e) {
+    setStatus($("#status"), "Failed: " + e.message, "bad");
+    log("connect failed: " + e.message);
+    link.close();
+    $("#connect").disabled = false;
+  }
+}
+
+async function loadDevice() {
+  try {
+    const t0 = performance.now();
+    await link.call(CMD.PING, new Uint8Array(32), 3000);
+    $("#rtt").textContent = `${Math.round(performance.now() - t0)} ms`;
+  } catch (e) { $("#rtt").textContent = e.message; }
+  try {
+    const f = await link.call(CMD.VERSION, new Uint8Array(0), 3000);
+    const dv = new DataView(f.data.buffer);
+    const n = dv.getUint32(8, true);
+    const text = new TextDecoder().decode(f.data.subarray(12, 12 + Math.max(0, n - 1))).replace(/\x1b\[[0-9;]*m/g, "");
+    const os = text.split("\n").find((l) => /OS\.+/.test(l));
+    $("#fw").textContent = (os ? os.replace(/^.*OS\.+:?\s*/, "") : text.split("\n").find((l) => l.trim()) || "?").trim();
+  } catch (e) { $("#fw").textContent = e.message; }
+  try {
+    const f = await link.call(CMD.PM5_BWM_GET_BATTERY, new Uint8Array(0), 3000);
+    const dv = new DataView(f.data.buffer);
+    if (f.data.length >= 19 && f.data[0] && f.data[1]) {
+      const states = ["not charging", "pre-charge", "charging", "charged"];
+      const ma = dv.getInt16(6, true);
+      $("#batt").textContent = `${dv.getUint16(2, true)} %, ${(dv.getUint16(4, true) / 1000).toFixed(2)} V, ${ma > 0 ? "+" : ""}${ma} mA, ${states[f.data[17]] || "?"}`;
+    } else {
+      $("#batt").textContent = "no fuel gauge";
+    }
+  } catch (e) { $("#batt").textContent = "not available"; }
+}
+
+async function readLF() {
+  $("#read").disabled = true;
+  $("#result").hidden = true;
+  const prog = $("#prog");
+  const stat = $("#lfstat");
+  try {
+    const cfgF = await link.call(CMD.LF_SAMPLING_GET_CONFIG, new Uint8Array(0), 3000);
+    const cfg = new DataView(cfgF.data.buffer);
+    const bps = cfg.getInt8(1), divisor = cfg.getInt16(3, true);
+    const khz = 12000 / (divisor + 1);
+    if (bps !== 8) throw new Error(`this page needs 8 bits per sample (device is set to ${bps}): run lf config -b 8`);
+    const want = Number($("#samples").value);
+    setStatus(stat, "Capturing...");
+    const t0 = performance.now();
+    const payload = new Uint8Array(5);
+    new DataView(payload.buffer).setUint32(0, want & 0x3fffffff, true);
+    const captureMs = (want || 400000) / khz + 8000;
+    const acq = await link.call(CMD.LF_ACQ_RAW_ADC, payload, captureMs);
+    const bits = new DataView(acq.data.buffer).getUint32(0, true);
+    const bytes = Math.floor(bits / 8);
+    const t1 = performance.now();
+    setStatus(stat, `Downloading ${bytes.toLocaleString()} bytes...`);
+    prog.hidden = false;
+    prog.value = 0;
+    const s = await link.download(bytes, (p) => { prog.value = p; });
+    const t2 = performance.now();
+    prog.hidden = true;
+    view.samples = s;
+    const em = decodeEM410x(s);
+    view.center = s.length / 2;
+    redraw();
+    const dl = (t2 - t1) / 1000;
+    setStatus(stat, `${s.length.toLocaleString()} samples at ${khz.toFixed(0)} kHz · capture ${((t1 - t0) / 1000).toFixed(1)} s · download ${dl.toFixed(1)} s (${(bytes / 1024 / dl).toFixed(0)} KB/s)`, "ok");
+    log(`lf read: ${s.length} samples, download ${(bytes / 1024 / dl).toFixed(0)} KB/s`);
+    const res = $("#result");
+    res.hidden = false;
+    if (em) {
+      res.innerHTML = `<div class="sub">EM410x ID</div><div class="id mono">${em.id}</div><div class="sub">RF/${em.clock}, row and column parity checked</div>`;
+      log(`EM410x ${em.id} (RF/${em.clock})`);
+    } else {
+      res.innerHTML = `<div class="sub">No EM410x tag found in this capture.</div>`;
+    }
+  } catch (e) {
+    prog.hidden = true;
+    setStatus(stat, "Failed: " + e.message, "bad");
+    log("lf read failed: " + e.message);
+  } finally {
+    $("#read").disabled = !connected;
+  }
+}
+
+$("#connect").addEventListener("click", () => (connected ? link.close() : connect()));
+$("#read").addEventListener("click", readLF);
+$("#overview").addEventListener("pointerdown", (ev) => {
+  if (!view.samples) return;
+  const r = ev.currentTarget.getBoundingClientRect();
+  view.center = ((ev.clientX - r.left) / r.width) * view.samples.length;
+  redraw();
+});
+window.addEventListener("resize", redraw);
+
+const saved = JSON.parse(localStorage.getItem("pm5ws") || "null");
+if (saved) { $("#url").value = saved.url; $("#key").value = saved.key; $("#remember").checked = true; }
+if (location.protocol === "https:") log("this page is served over https, so the browser blocks ws:// links: open it from a file or http://");
+redraw();
+</script>
+</body>
+</html>
