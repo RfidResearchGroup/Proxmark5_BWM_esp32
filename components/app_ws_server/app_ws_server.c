@@ -68,6 +68,8 @@
 #define WS_CLOSE_TOO_BIG            1009
 #define WS_CLOSE_TRY_LATER          1013
 
+#define WS_DRAIN_MAX                (64 * 1024)   // larger oversized frames are closed without draining
+
 typedef struct {
     httpd_handle_t hd;
     esp_timer_handle_t auth_timer;
@@ -75,6 +77,7 @@ typedef struct {
     volatile int client_fd;         // -1: no client
     volatile int auth_fd;           // client the running auth timer belongs to
     volatile bool authed;
+    volatile uint8_t ctrl_waiting;  // server task wants tx_lock; data frames step aside
     app_ws_server_rx_callback_t rx_callback;
     app_ws_server_link_callback_t link_callback;
     uint16_t port;
@@ -151,7 +154,9 @@ static void client_clear(void) {
  * @brief Send one frame from the handler (server task), under tx_lock
  */
 static esp_err_t ws_send_frame_locked(httpd_req_t *req, httpd_ws_frame_t *frame) {
+    s_ctx->ctrl_waiting++;
     xSemaphoreTake(s_ctx->tx_lock, portMAX_DELAY);
+    s_ctx->ctrl_waiting--;
     esp_err_t err = httpd_ws_send_frame(req, frame);
     xSemaphoreGive(s_ctx->tx_lock);
     return err;
@@ -297,6 +302,16 @@ static esp_err_t ws_handler(httpd_req_t *req) {
     }
     if (frame.len > CONFIG_CMD_PAYLOAD_SIZE) {
         ESP_LOGW(TAG, "Frame of %u bytes over the %d limit", (unsigned)frame.len, CONFIG_CMD_PAYLOAD_SIZE);
+        // Closing with the payload unread sends a TCP reset, which can discard the CLOSE frame
+        size_t left = frame.len <= WS_DRAIN_MAX ? frame.len : 0;
+        while (left > 0) {
+            int n = httpd_socket_recv(req->handle, httpd_req_to_sockfd(req), (char *)s_ctx->rx_buffer,
+                                      left < sizeof(s_ctx->rx_buffer) ? left : sizeof(s_ctx->rx_buffer), 0);
+            if (n <= 0) {
+                break;
+            }
+            left -= n;
+        }
         return ws_close(req, WS_CLOSE_TOO_BIG);
     }
     if (frame.len > 0) {
@@ -552,6 +567,11 @@ esp_err_t app_ws_server_stop(void) {
 esp_err_t app_ws_server_send(uint8_t *data, size_t length) {
     if (s_ctx == NULL) {
         return ESP_ERR_INVALID_STATE;
+    }
+    // The UART task outranks the server task and would retake the lock before it ever
+    // runs, holding back PONG and CLOSE replies for a whole transfer
+    while (s_ctx->ctrl_waiting) {
+        vTaskDelay(1);
     }
     xSemaphoreTake(s_ctx->tx_lock, portMAX_DELAY);
     httpd_handle_t hd = s_ctx->hd;
