@@ -7,7 +7,7 @@ toolchain used for the PM5 itself.
 
 There are two ways to get firmware onto it:
 
-- **OTA over the PM5 link** — `hw bwm upgrade` from the pm3 client. No wires.
+- **OTA over the PM5 link** — `pm5 bwm upgrade` from the pm3 client. No wires.
   Works on a BWM that still boots and responds. **This is the normal path.**
 - **Serial (esptool) via the 5-pin header** — for first provisioning or
   recovering a bricked module. Needs physical access to the header.
@@ -89,7 +89,7 @@ build/proxmark5_ble_wifi_module.bin
 
 > This is the **app** image (starts with `0xE9`, ESP32-C2 `chip_id 0x000C`).
 > It is what OTA and `app_a`/`app_b` expect — **not** the combined/merged
-> `*-merged.bin` that esptool writes at offset 0x0. `hw bwm upgrade` validates
+> `*-merged.bin` that esptool writes at offset 0x0. `pm5 bwm upgrade` validates
 > this and refuses anything else.
 
 Optional: set a meaningful version string so `hw status` shows something other
@@ -108,7 +108,7 @@ idf.py -D PROJECT_VER="my-build-1" build
 From the pm3 client, with the PM5 connected:
 
 ```
-[usb] pm5 --> hw bwm upgrade -f build/proxmark5_ble_wifi_module.bin
+[usb] pm5 --> pm5 bwm upgrade -f build/proxmark5_ble_wifi_module.bin
 ```
 
 - Works on a BWM that boots and responds. Confirm afterwards with `hw status`
@@ -141,7 +141,7 @@ instant the firmware faults.
 
 ## Partition layout (for reference)
 
-The OTA scheme uses two app slots so `hw bwm upgrade` can write the inactive
+The OTA scheme uses two app slots so `pm5 bwm upgrade` can write the inactive
 one and switch to it on reboot:
 
 | partition | type       | size    | purpose                    |
