@@ -937,7 +937,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
             static const char *const tasks[] = {
                 "main", "IDLE", "IDLE0", "Tmr Svc", "esp_timer", "sys_evt", "tiT", "wifi",
                 "nimble_host", "ble_ll", "bt_ll", "btController", "mdns", "mqtt_task", "uTask",
-                "tcp_server", "tcp_client", "udp_server", "udp_client", "wifiConnTask", "wifiScanTask",
+                "tcp_server", "tcp_client", "udp_server", "udp_client", "httpd", "wifiConnTask", "wifiScanTask",
             };
             uint8_t resp[6 + 2 * APP_UART_RX_ERR_COUNT + sizeof(tasks) / sizeof(tasks[0]) * (1 + 16 + 2)];
             uint32_t up = (uint32_t)(esp_timer_get_time() / 1000000);

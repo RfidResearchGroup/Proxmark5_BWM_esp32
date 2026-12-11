@@ -69,6 +69,8 @@
 #define WS_CLOSE_TRY_LATER          1013
 
 #define WS_DRAIN_MAX                (64 * 1024)   // larger oversized frames are closed without draining
+#define WS_RX_STATIC_LEN            512           // fits pm3 commands; heap use peaks while sending
+#define WS_CLOSE_INTERNAL           1011
 
 typedef struct {
     httpd_handle_t hd;
@@ -88,7 +90,7 @@ typedef struct {
     char run_path[APP_WS_SERVER_PATH_MAX_LEN + 1];
     uint8_t key[APP_WS_SERVER_KEY_MAX_LEN];
     uint8_t nonce[APP_WS_SERVER_NONCE_LEN];
-    uint8_t rx_buffer[CONFIG_CMD_PAYLOAD_SIZE];
+    uint8_t rx_buffer[WS_RX_STATIC_LEN];  // larger frames get a heap buffer
 } app_ws_server_ctx_t;
 
 static app_ws_server_ctx_t *s_ctx = NULL;
@@ -282,6 +284,40 @@ static esp_err_t on_handshake(httpd_req_t *req) {
     return send_challenge(req);
 }
 
+static esp_err_t handle_frame(httpd_req_t *req, httpd_ws_frame_t *frame) {
+    switch (frame->type) {
+        case HTTPD_WS_TYPE_BINARY:
+        case HTTPD_WS_TYPE_CONTINUE: // a fragmented message is still just bytes of the stream
+            if (!s_ctx->authed) {
+                return check_auth_response(req, frame->payload, frame->len);
+            }
+            if (frame->len > 0 && s_ctx->rx_callback) {
+                s_ctx->rx_callback(frame->payload, (uint16_t)frame->len);
+            }
+            return ESP_OK;
+        case HTTPD_WS_TYPE_TEXT:
+            return ws_close(req, WS_CLOSE_UNSUPPORTED);
+        case HTTPD_WS_TYPE_PING: {
+            // Answer with the same payload (RFC 6455 5.5.2)
+            httpd_ws_frame_t pong = {
+                .final = true,
+                .type = HTTPD_WS_TYPE_PONG,
+                .payload = frame->payload,
+                .len = frame->len,
+            };
+            return ws_send_frame_locked(req, &pong);
+        }
+        case HTTPD_WS_TYPE_CLOSE: {
+            // Echo the close and drop the session (RFC 6455 5.5.1)
+            httpd_ws_frame_t close_frame = { .final = true, .type = HTTPD_WS_TYPE_CLOSE };
+            ws_send_frame_locked(req, &close_frame);
+            return ESP_FAIL;
+        }
+        default: // PONG: nothing to do
+            return ESP_OK;
+    }
+}
+
 static esp_err_t ws_handler(httpd_req_t *req) {
     if (s_ctx == NULL) {
         return ESP_FAIL;
@@ -314,45 +350,24 @@ static esp_err_t ws_handler(httpd_req_t *req) {
         }
         return ws_close(req, WS_CLOSE_TOO_BIG);
     }
-    if (frame.len > 0) {
-        frame.payload = s_ctx->rx_buffer;
-        err = httpd_ws_recv_frame(req, &frame, frame.len);
-        if (err != ESP_OK) {
-            return err;
-        }
-    }
 
-    switch (frame.type) {
-        case HTTPD_WS_TYPE_BINARY:
-        case HTTPD_WS_TYPE_CONTINUE: // a fragmented message is still just bytes of the stream
-            if (!s_ctx->authed) {
-                return check_auth_response(req, frame.payload, frame.len);
-            }
-            if (frame.len > 0 && s_ctx->rx_callback) {
-                s_ctx->rx_callback(frame.payload, (uint16_t)frame.len);
-            }
-            return ESP_OK;
-        case HTTPD_WS_TYPE_TEXT:
-            return ws_close(req, WS_CLOSE_UNSUPPORTED);
-        case HTTPD_WS_TYPE_PING: {
-            // Answer with the same payload (RFC 6455 5.5.2)
-            httpd_ws_frame_t pong = {
-                .final = true,
-                .type = HTTPD_WS_TYPE_PONG,
-                .payload = frame.payload,
-                .len = frame.len,
-            };
-            return ws_send_frame_locked(req, &pong);
+    uint8_t *heap_buf = NULL;
+    if (frame.len > sizeof(s_ctx->rx_buffer)) {
+        heap_buf = malloc(frame.len);
+        if (heap_buf == NULL) {
+            ESP_LOGE(TAG, "No memory for a %u byte frame", (unsigned)frame.len);
+            return ws_close(req, WS_CLOSE_INTERNAL);
         }
-        case HTTPD_WS_TYPE_CLOSE: {
-            // Echo the close and drop the session (RFC 6455 5.5.1)
-            httpd_ws_frame_t close_frame = { .final = true, .type = HTTPD_WS_TYPE_CLOSE };
-            ws_send_frame_locked(req, &close_frame);
-            return ESP_FAIL;
-        }
-        default: // PONG: nothing to do
-            return ESP_OK;
     }
+    if (frame.len > 0) {
+        frame.payload = heap_buf ? heap_buf : s_ctx->rx_buffer;
+        err = httpd_ws_recv_frame(req, &frame, frame.len);
+    }
+    if (err == ESP_OK) {
+        err = handle_frame(req, &frame);
+    }
+    free(heap_buf);
+    return err;
 }
 
 /**
