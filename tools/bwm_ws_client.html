@@ -20,8 +20,11 @@
  Logs in (HMAC-SHA256 challenge, see bwm_ws_client.py) and talks the
  Proxmark3 NG frame protocol to the PM5 over the link.
 
- Open this file directly (file://) or from http://localhost: WebCrypto needs a
- secure context, and an https:// page may not open a ws:// link.
+ Also reads LF samples, draws them and decodes EM410x IDs.
+
+ Open this file directly (file://), or serve it with python3 -m http.server for
+ a phone. An https:// page may not open a ws:// link. Where the browser has no
+ WebCrypto (plain http:// from another host) the page uses its own HMAC-SHA256.
 -----------------------------------------------------------------------------
 -->
 <html lang="en">
@@ -87,8 +90,29 @@
   @media (max-width: 800px) {
     main { grid-template-columns: 1fr; height: auto; }
     #console { min-height: 50vh; }
+    /* one column: the waveform right below the LF read button */
+    main > aside, main > .right { display: contents; }
+    #raw-sec { order: 1; }
+    .term { order: 2; }
   }
   aside { display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+  .right { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+  .right .term { flex: 1; }
+  select {
+    width: 100%;
+    padding: 7px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+  }
+  canvas { width: 100%; display: block; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+  #overview { height: 56px; cursor: crosshair; }
+  #detail { height: 160px; margin-top: 8px; }
+  #lf-result { margin-top: 10px; font-size: 13px; color: var(--muted); }
+  #lf-result .id { font: 22px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text); letter-spacing: .04em; }
+  progress { width: 100%; height: 6px; margin-top: 10px; }
   section {
     background: var(--panel);
     border: 1px solid var(--line);
@@ -204,10 +228,24 @@
         <button data-cmd="status" disabled title="CMD_STATUS, includes a short speed test">Status</button>
         <button data-cmd="caps" disabled title="CMD_CAPABILITIES">Capabilities</button>
         <button data-cmd="break" disabled title="CMD_BREAK_LOOP: stop a running operation">Break loop</button>
+        <button data-cmd="battery" disabled title="CMD_PM5_BWM_GET_BATTERY">Battery</button>
       </div>
     </section>
 
-    <section aria-labelledby="h-raw">
+    <section aria-labelledby="h-lf">
+      <h2 id="h-lf">LF read</h2>
+      <label for="lf-samples">Samples</label>
+      <select id="lf-samples">
+        <option value="20000">20,000 (fast)</option>
+        <option value="60000" selected>60,000</option>
+        <option value="0">Full buffer</option>
+      </select>
+      <p class="hint">Hold a 125 kHz tag on the antenna. EM410x IDs are decoded.</p>
+      <div class="row"><button id="lf-read" class="primary" disabled>Read LF</button></div>
+      <progress id="lf-prog" max="1" value="0" hidden></progress>
+    </section>
+
+    <section aria-labelledby="h-raw" id="raw-sec">
       <h2 id="h-raw">Raw NG command</h2>
       <label for="raw-cmd">Command (hex)</label>
       <input id="raw-cmd" type="text" value="0109" spellcheck="false" autocomplete="off">
@@ -218,6 +256,14 @@
     </section>
   </aside>
 
+  <div class="right">
+  <section aria-labelledby="h-wave" id="wave" hidden>
+    <h2 id="h-wave">LF samples</h2>
+    <canvas id="overview"></canvas>
+    <canvas id="detail"></canvas>
+    <p class="hint">Click the overview to move the zoomed view; the zoomed view scales to the signal.</p>
+    <div id="lf-result"></div>
+  </section>
   <div class="term">
     <div class="term-bar">
       <label><input id="show-frames" type="checkbox"> Show frames</label>
@@ -225,6 +271,7 @@
       <button id="clear">Clear</button>
     </div>
     <pre id="console" aria-live="polite"></pre>
+  </div>
   </div>
 </main>
 
@@ -251,7 +298,11 @@ const CMD = {
   CAPABILITIES: 0x0112,
   WTX: 0x0116,
   BREAK_LOOP: 0x0118,
+  PM5_BWM_GET_BATTERY: 0x0184,
+  LF_ACQ_RAW_ADC: 0x0205,
+  DOWNLOAD_BIGBUF: 0x0207,
   DOWNLOADED_BIGBUF: 0x0208,
+  LF_SAMPLING_GET_CONFIG: 0x0228,
 };
 
 const FLAG_LOG = 0x01, FLAG_NEWLINE = 0x02, FLAG_INPLACE = 0x04;
@@ -267,6 +318,63 @@ const PM3_STATUS = {
   '-26': 'PM3_ENOPACS', '-27': 'PM3_ELENGTH', '-28': 'PM3_ENOKEY', '-29': 'PM3_ECRYPTO',
   '-30': 'PM3_ENOFILE', '-98': 'PM3_ENODATA', '-99': 'PM3_EFATAL',
 };
+
+// fallback for pages that are not a secure context (http:// from a phone), where crypto.subtle is missing
+function sha256(msg) {
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+  const H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const len = msg.length, total = Math.ceil((len + 9) / 64) * 64;
+  const m = new Uint8Array(total);
+  m.set(msg);
+  m[len] = 0x80;
+  const dv = new DataView(m.buffer);
+  dv.setUint32(total - 4, len * 8, false);
+  dv.setUint32(total - 8, Math.floor(len / 0x20000000), false);
+  const W = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let o = 0; o < total; o += 64) {
+    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(o + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + W[i]) >>> 0;
+      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    H[0] += a; H[1] += b; H[2] += c; H[3] += d; H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+  }
+  const out = new Uint8Array(32);
+  const ov = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) ov.setUint32(i * 4, H[i], false);
+  return out;
+}
+
+function hmacSha256Js(key, msg) {
+  let k = key.length > 64 ? sha256(key) : key;
+  const pad = (x) => { const p = new Uint8Array(64).fill(x); for (let i = 0; i < k.length; i++) p[i] ^= k[i]; return p; };
+  const join = (a, b) => { const r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return r; };
+  return sha256(join(pad(0x5c), sha256(join(pad(0x36), msg))));
+}
+
+async function hmacSha256(key, msg) {
+  if (window.crypto && crypto.subtle) {
+    const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return new Uint8Array(await crypto.subtle.sign('HMAC', k, msg));
+  }
+  return hmacSha256Js(key, msg);
+}
 
 // ---- login (app_ws_server.c, bwm_ws_client.py) -----------------------------
 const AUTH_CHALLENGE = [0x50, 0x4d, 0x35, 0x41];   // "PM5A"
@@ -400,6 +508,7 @@ let rx = new Uint8Array(0);
 let authTimer = null;
 let userClosed = false;
 let pending = new Map();   // cmd -> { resolve, timer }
+let bigbufSink = null;     // takes CMD_DOWNLOADED_BIGBUF chunks during an LF read
 
 function setState(text, kind) {
   $('state-text').textContent = text;
@@ -415,7 +524,7 @@ function setConnected(on) {
 
 function setReady(on) {
   ready = on;
-  for (const b of document.querySelectorAll('[data-cmd], #raw-send')) {
+  for (const b of document.querySelectorAll('[data-cmd], #raw-send, #lf-read')) {
     b.disabled = !on;
   }
 }
@@ -433,10 +542,6 @@ async function connect() {
     key = parseHex(keyText);
     if (!key || key.length < 16 || key.length > 64) {
       log('Key must be 16..64 bytes of hex', 'c-err');
-      return;
-    }
-    if (!window.crypto || !crypto.subtle) {
-      log('WebCrypto is not available here. Open this file directly (file://) or from http://localhost.', 'c-err');
       return;
     }
   }
@@ -525,7 +630,7 @@ function isChallenge(d) {
 async function handleLogin(data, key) {
   if (sameBytes(data, AUTH_OK)) {
     clearTimeout(authTimer);
-    log(`Logged in, max frame ${maxFrame} bytes`, 'c-ok');
+    log(`Logged in (HMAC-SHA256, ${window.crypto && crypto.subtle ? 'WebCrypto' : 'built-in'}), max frame ${maxFrame} bytes`, 'c-ok');
     linkUp();
     return;
   }
@@ -542,9 +647,7 @@ async function handleLogin(data, key) {
   const nonce = data.slice(5, 5 + NONCE_LEN);
   maxFrame = data[5 + NONCE_LEN] | (data[6 + NONCE_LEN] << 8);
   try {
-    const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-    const mac = await crypto.subtle.sign('HMAC', k, nonce);
-    ws.send(mac);
+    ws.send(await hmacSha256(key, nonce));
   } catch (e) {
     log(`HMAC failed: ${e.message}`, 'c-err');
     ws.close();
@@ -705,6 +808,10 @@ function handleFrame(f) {
     case CMD.WTX:
       return;   // device asks for more time, nothing to do
     case CMD.DOWNLOADED_BIGBUF:
+      if (bigbufSink) {
+        bigbufSink(f);
+        return;
+      }
       if (!pending.has(f.cmd)) {
         return;   // filler data of the status speed test
       }
@@ -782,6 +889,240 @@ function breakLoop() {
   log('Sent CMD_BREAK_LOOP', 'c-info');
 }
 
+async function battery() {
+  const r = await request(CMD.PM5_BWM_GET_BATTERY, null, 3000);
+  if (!r) {
+    log('Battery: no reply', 'c-err');
+    return;
+  }
+  if (r.status !== 0 || r.data.length < 19) {
+    log(`Battery: ${statusName(r.status)}`, 'c-err');
+    return;
+  }
+  if (!r.data[0] || !r.data[1]) {
+    log('Battery: no fuel gauge', 'c-warn');
+    return;
+  }
+  const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+  const states = ['not charging', 'pre-charge', 'charging', 'charged'];
+  const ma = v.getInt16(6, true);
+  log(`Battery: ${v.getUint16(2, true)} %, ${(v.getUint16(4, true) / 1000).toFixed(2)} V, ${ma > 0 ? '+' : ''}${ma} mA, ${states[r.data[17]] || '?'}`, 'c-info');
+}
+
+// ---- LF read ------------------------------------------------------------------
+function decodeEM410x(s) {
+  if (s.length < 2000) return null;
+  // Manchester averages out over each bit, so a moving average removes baseline drift
+  const W = 256, start = 500;
+  const pre = new Float64Array(s.length + 1);
+  for (let i = 0; i < s.length; i++) pre[i + 1] = pre[i] + s[i];
+  const d = new Float32Array(s.length - start);
+  for (let i = start; i < s.length; i++) {
+    const a = Math.max(0, i - W / 2), b = Math.min(s.length, i + W / 2);
+    d[i - start] = s[i] - (pre[b] - pre[a]) / (b - a);
+  }
+  const sorted = Array.from(d).sort((x, y) => x - y);
+  const lo = sorted[Math.floor(sorted.length * 0.05)], hi = sorted[Math.floor(sorted.length * 0.95)];
+  if (hi - lo < 8) return null;
+  const mid = (hi + lo) / 2, hyst = (hi - lo) * 0.15;
+  const runs = [];
+  let level = d[0] > mid ? 1 : 0, len = 0;
+  for (const v of d) {
+    if (level === 0 && v > mid + hyst) { runs.push([0, len]); level = 1; len = 0; }
+    else if (level === 1 && v < mid - hyst) { runs.push([1, len]); level = 0; len = 0; }
+    len++;
+  }
+  runs.push([level, len]);
+
+  for (const clock of [64, 32, 50, 40, 16, 128]) {
+    const half = clock / 2;
+    const segments = [[]];
+    for (const [lvl, n] of runs) {
+      const k = Math.round(n / half);
+      if ((k === 1 || k === 2) && Math.abs(n - k * half) <= half * 0.4) {
+        for (let j = 0; j < k; j++) segments[segments.length - 1].push(lvl);
+      } else if (segments[segments.length - 1].length) {
+        segments.push([]);
+      }
+    }
+    for (const halves of segments) {
+      if (halves.length < 140) continue;
+      for (const shift of [0, 1]) {
+        const bits = [];
+        for (let i = shift; i + 1 < halves.length; i += 2) {
+          if (halves[i] === halves[i + 1]) break;
+          bits.push(halves[i]);
+        }
+        for (const invert of [0, 1]) {
+          const id = findEM410xFrame(invert ? bits.map((b) => 1 - b) : bits);
+          if (id) return { id, clock };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// a tag repeats its 64-bit frame, so a match must be followed by the same frame
+function findEM410xFrame(bits) {
+  for (let i = 0; i + 128 <= bits.length; i++) {
+    const id = em410xAt(bits, i);
+    if (id && em410xAt(bits, i + 64) === id) return id;
+  }
+  return null;
+}
+
+function em410xAt(bits, i) {
+  if (i + 64 > bits.length) return null;
+  for (let j = 0; j < 9; j++) if (bits[i + j] !== 1) return null;
+  if (bits[i + 63] !== 0) return null;
+  const nibbles = [];
+  const col = [0, 0, 0, 0];
+  for (let r = 0; r < 10; r++) {
+    const o = i + 9 + r * 5;
+    let v = 0, par = 0;
+    for (let c = 0; c < 4; c++) { v = (v << 1) | bits[o + c]; par ^= bits[o + c]; col[c] ^= bits[o + c]; }
+    if (par !== bits[o + 4]) return null;
+    nibbles.push(v);
+  }
+  for (let c = 0; c < 4; c++) if (col[c] !== bits[i + 59 + c]) return null;
+  return nibbles.map((n) => n.toString(16).toUpperCase()).join('');
+}
+
+const view = { samples: null, center: 0, width: 1024 };
+
+function setupCanvas(c) {
+  const r = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  c.width = Math.round(w * r);
+  c.height = Math.round(h * r);
+  const ctx = c.getContext('2d');
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+  return { ctx, w, h };
+}
+
+function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+function drawTrace(canvas, s, from, to, marker, autoscale) {
+  const { ctx, w, h } = setupCanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+  ctx.strokeStyle = cssVar('--line');
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
+  ctx.stroke();
+  if (!s || to <= from) return;
+  let lo = 0, hi = 255;
+  if (autoscale) {
+    lo = 255; hi = 0;
+    for (let i = from; i < to; i++) { if (s[i] < lo) lo = s[i]; if (s[i] > hi) hi = s[i]; }
+    const pad = Math.max(4, (hi - lo) * 0.1);
+    lo -= pad; hi += pad;
+  }
+  const y = (v) => h - 4 - ((v - lo) / (hi - lo)) * (h - 8);
+  const span = to - from;
+  ctx.strokeStyle = cssVar('--accent');
+  ctx.beginPath();
+  if (span <= w * 2) {
+    for (let i = from; i < to; i++) {
+      const x = ((i - from) / span) * w;
+      if (i === from) ctx.moveTo(x, y(s[i])); else ctx.lineTo(x, y(s[i]));
+    }
+  } else {
+    for (let x = 0; x < w; x++) {
+      const a = from + Math.floor((x / w) * span), b = from + Math.floor(((x + 1) / w) * span);
+      let mn = 255, mx = 0;
+      for (let i = a; i < Math.max(b, a + 1); i++) { if (s[i] < mn) mn = s[i]; if (s[i] > mx) mx = s[i]; }
+      if (x === 0) ctx.moveTo(x + 0.5, y(mx)); else ctx.lineTo(x + 0.5, y(mx));
+      ctx.lineTo(x + 0.5, y(mn));
+    }
+  }
+  ctx.stroke();
+  if (marker) {
+    ctx.fillStyle = cssVar('--accent') + '33';
+    const x0 = ((marker[0] - from) / span) * w, x1 = ((marker[1] - from) / span) * w;
+    ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+  }
+}
+
+function redraw() {
+  const s = view.samples;
+  const n = s ? s.length : 0;
+  const half = Math.min(view.width, n) / 2;
+  const c = Math.min(Math.max(view.center, half), n - half);
+  drawTrace($('overview'), s, 0, n, s ? [c - half, c + half] : null);
+  drawTrace($('detail'), s, Math.max(0, Math.floor(c - half)), Math.min(n, Math.ceil(c + half)), null, true);
+}
+
+function download(bytes) {
+  const out = new Uint8Array(bytes);
+  let got = 0;
+  bigbufSink = (f) => {
+    const off = new DataView(f.data.buffer, f.data.byteOffset).getUint32(0, true);
+    const part = f.data.subarray(4);
+    if (off + part.length <= bytes) out.set(part, off);
+    got += part.length;
+    $('lf-prog').value = got / bytes;
+  };
+  const req = new Uint8Array(8);
+  new DataView(req.buffer).setUint32(4, bytes, true);
+  // at least 5 KB/s, plus slack for a slow WiFi start
+  return request(CMD.DOWNLOAD_BIGBUF, req, 10000 + bytes / 5).then((r) => {
+    bigbufSink = null;
+    if (!r) throw new Error(ws ? 'download timed out' : 'link closed');
+    if (got < bytes) throw new Error(`download incomplete: ${got} of ${bytes} bytes`);
+    return out;
+  });
+}
+
+async function lfRead() {
+  if (!ready) return;
+  $('lf-read').disabled = true;
+  const prog = $('lf-prog');
+  try {
+    const c = await request(CMD.LF_SAMPLING_GET_CONFIG, null, 3000);
+    if (!c || c.data.length < 5) throw new Error('no LF config reply');
+    const cv = new DataView(c.data.buffer, c.data.byteOffset, c.data.byteLength);
+    const bps = cv.getInt8(1), divisor = cv.getInt16(3, true);
+    const khz = 12000 / (divisor + 1);
+    if (bps !== 8) throw new Error(`needs 8 bits per sample, the device uses ${bps}: run lf config -b 8`);
+    const want = Number($('lf-samples').value);
+    const payload = new Uint8Array(5);
+    new DataView(payload.buffer).setUint32(0, want & 0x3fffffff, true);
+    log(`LF read: capturing ${want ? want.toLocaleString() + ' samples' : 'a full buffer'} at ${khz.toFixed(0)} kHz…`, 'c-info');
+    const t0 = performance.now();
+    const acq = await request(CMD.LF_ACQ_RAW_ADC, payload, (want || 400000) / khz + 8000);
+    if (!acq) throw new Error(ws ? 'capture timed out' : 'link closed');
+    if (acq.status !== 0) throw new Error(`capture failed: ${statusName(acq.status)}`);
+    const bytes = Math.floor(new DataView(acq.data.buffer, acq.data.byteOffset).getUint32(0, true) / 8);
+    const t1 = performance.now();
+    prog.value = 0;
+    prog.hidden = false;
+    const s = await download(bytes);
+    const t2 = performance.now();
+    const dl = (t2 - t1) / 1000;
+    log(`LF read: ${s.length.toLocaleString()} samples, capture ${((t1 - t0) / 1000).toFixed(1)} s, download ${dl.toFixed(1)} s (${(bytes / 1024 / dl).toFixed(0)} KB/s)`, 'c-ok');
+    view.samples = s;
+    view.center = s.length / 2;
+    $('wave').hidden = false;
+    redraw();
+    const em = decodeEM410x(s);
+    const res = $('lf-result');
+    if (em) {
+      res.innerHTML = `EM410x ID <div class="id">${em.id}</div>RF/${em.clock}, row and column parity checked`;
+      log(`EM410x ID ${em.id} (RF/${em.clock})`, 'c-ok');
+    } else {
+      res.textContent = 'No EM410x tag found in this capture.';
+    }
+  } catch (e) {
+    bigbufSink = null;
+    log(`LF read: ${e.message}`, 'c-err');
+  } finally {
+    prog.hidden = true;
+    $('lf-read').disabled = !ready;
+  }
+}
+
 async function rawSend() {
   const cmdBytes = parseHex($('raw-cmd').value);
   if (!cmdBytes || cmdBytes.length < 1 || cmdBytes.length > 2) {
@@ -803,11 +1144,19 @@ async function rawSend() {
 }
 
 // ---- wiring -------------------------------------------------------------------
-const actions = { ping: () => ping(false), version, status, caps, break: breakLoop };
+const actions = { ping: () => ping(false), version, status, caps, break: breakLoop, battery };
 
 $('connect').addEventListener('click', connect);
 $('disconnect').addEventListener('click', disconnect);
 $('raw-send').addEventListener('click', rawSend);
+$('lf-read').addEventListener('click', lfRead);
+$('overview').addEventListener('pointerdown', (ev) => {
+  if (!view.samples) return;
+  const r = ev.currentTarget.getBoundingClientRect();
+  view.center = ((ev.clientX - r.left) / r.width) * view.samples.length;
+  redraw();
+});
+window.addEventListener('resize', () => view.samples && redraw());
 $('clear').addEventListener('click', () => {
   con.replaceChildren();
   inplaceLine = null;
@@ -824,9 +1173,6 @@ for (const id of ['url', 'key']) {
 const savedUrl = localStorage.getItem('pm5ws.url');
 if (savedUrl) {
   $('url').value = savedUrl;
-}
-if (!window.isSecureContext) {
-  log('This page is not a secure context, so the login (WebCrypto) will not work. Open the file directly or from http://localhost.', 'c-warn');
 }
 log('Enter the server URL and key, then Connect.', 'c-dim');
 </script>

@@ -1635,11 +1635,12 @@ ws.onmessage = async (ev) => {          // first message: the challenge
 };
 ```
 
-`tools/ws_demo.html` is a complete browser client in one file: it logs in, shows
-firmware and battery, reads LF samples, draws them and decodes EM410x IDs. Open it
-as a local file, or serve `tools/` with `python3 -m http.server` for a phone. Over
-plain `http://` from another host the browser has no WebCrypto, so the page falls
-back to its own HMAC-SHA256.
+`tools/bwm_ws_client.html` is a browser client in one file: it logs in, sends
+commands (ping, version, status, battery, raw NG frames) and shows the firmware's
+output, and reads LF samples, draws them and decodes EM410x IDs. Open it as a
+local file, or serve `tools/` with `python3 -m http.server` for a phone. Over plain
+`http://` from another host the browser has no WebCrypto, so the page falls back
+to its own HMAC-SHA256.
 
 **Limits.** Traffic is not encrypted (`ws://`): the login keeps others from using
 the link, not from reading it on the WiFi network. A page served over `https://`
