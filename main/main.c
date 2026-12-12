@@ -120,6 +120,9 @@ static timed_hold_t s_ota_hold = { .set = app_power_hold_full_speed, .name = "ot
 // APP_CMD_SET_SYS_FULL_SPEED_HOLD: the PM5 sets it before it resets into its
 // bootrom to flash, and its new OS releases it at boot. 300 s covers a slow flash.
 static timed_hold_t s_host_hold = { .set = app_power_hold_host, .name = "host_hold", .timeout_us = 300LL * 1000 * 1000 };
+// APP_CMD_SET_BLE_ADV_FAST: the PM5 holds it while on USB power and refreshes it
+// every 60 s, so a host that went away cannot leave it on.
+static timed_hold_t s_adv_fast_hold = { .set = app_ble_set_adv_fast_hold, .name = "adv_fast_hold", .timeout_us = 180LL * 1000 * 1000 };
 
 static void ota_power_hold(bool hold) {
     (void)timed_hold(&s_ota_hold, hold);
@@ -3841,6 +3844,20 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
 
         case APP_CMD_GET_BLE_ENABLE: {
             app_uart_send_response(cmd, &ble_enable, sizeof(ble_enable));
+            break;
+        }
+
+        case APP_CMD_SET_BLE_ADV_FAST: {
+            if (length != 1 || p_data[0] > 1) {
+                uart_cmd_error_report(cmd, ESP_ERR_INVALID_ARG);
+                break;
+            }
+            esp_err_t err = timed_hold(&s_adv_fast_hold, p_data[0] != 0);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, &p_data[0], 1);
             break;
         }
 

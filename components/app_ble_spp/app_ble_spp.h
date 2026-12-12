@@ -59,6 +59,10 @@ esp_err_t app_ble_get_tx_power(uint8_t type, uint8_t *level);
 // before app_ble_init(). Driven by app_power.c.
 esp_err_t app_ble_set_adv_low_duty(bool low_duty);
 
+// Fast advertising despite low duty, while the host is on external power
+// (APP_CMD_SET_BLE_ADV_FAST). Takes effect at once; not persisted.
+esp_err_t app_ble_set_adv_fast_hold(bool hold);
+
 // --- The following APIs can only be called after app_ble_start() has been invoked to start the BLE stack
 
 esp_err_t app_ble_get_bonded_count(uint8_t *count);

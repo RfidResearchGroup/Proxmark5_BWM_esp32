@@ -43,9 +43,9 @@
 // Advertising duty. Zeroed interval params = NimBLE's "fast" default (30-60 ms):
 // quick to find, but kept up forever it is the module's largest idle radio cost.
 // Low duty: fast for ADV_FAST_DURATION_MS after boot, a disconnect or a duty
-// change, then ADV_SLOW_ITVL, under the 1.285 s that phones scan for reliably.
+// change, then ADV_SLOW_ITVL, short enough for a 3 s host scan to catch.
 #define ADV_FAST_DURATION_MS            30000
-#define ADV_SLOW_ITVL                   1636    // 1022.5 ms in 0.625 ms units
+#define ADV_SLOW_ITVL                   668     // 417.5 ms in 0.625 ms units
 #define KEY_BLE_NOTIFY_RETRY_NOMEM      "ble_ntf_nmem"
 #define KEY_BLE_NOTIFY_RETRY_FAIL       "ble_ntf_fail"
 #define KEY_BLE_TX_POWER_ADV            "ble_txp_adv"
@@ -129,6 +129,8 @@ static app_ble_ctx_t *s_ctx = NULL;
 static bool s_adv_low_duty = true;
 // true once the fast phase expired without a connection
 static bool s_adv_slow = false;
+// host on external power: fast default despite power save (app_ble_set_adv_fast_hold)
+static bool s_adv_fast_hold = false;
 static const char *TAG = "ble_spp";
 
 /**
@@ -679,7 +681,8 @@ static void ble_spp_server_advertise(void) {
     adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
     int32_t duration_ms = BLE_HS_FOREVER;
-    if (s_adv_low_duty) {
+    bool low_duty = s_adv_low_duty && !s_adv_fast_hold;
+    if (low_duty) {
         if (s_adv_slow) {
             adv_params.itvl_min = ADV_SLOW_ITVL;
             adv_params.itvl_max = ADV_SLOW_ITVL;
@@ -707,16 +710,13 @@ static void ble_spp_server_advertise(void) {
     if (rc != 0) {
         ESP_LOGE(TAG, "Failed to start advertising: rc=%d", rc);
     } else {
-        ESP_LOGI(TAG, "advertising (%s interval)", (s_adv_low_duty && s_adv_slow) ? "slow" : "fast");
+        ESP_LOGI(TAG, "advertising (%s interval)", (low_duty && s_adv_slow) ? "slow" : "fast");
     }
 }
 
-esp_err_t app_ble_set_adv_low_duty(bool low_duty) {
-    if (s_adv_low_duty == low_duty) {
-        return ESP_OK;
-    }
-    s_adv_low_duty = low_duty;
-    s_adv_slow = false;   // either way the next run starts with the fast phase
+// Restarts advertising after a duty change; the next run starts with the fast phase.
+static esp_err_t adv_duty_changed(void) {
+    s_adv_slow = false;
     // The interval is fixed when advertising starts: if we are advertising now,
     // stop and start again. An explicit stop raises no ADV_COMPLETE, so restart
     // here; ble_spp_server_advertise() is a no-op while connected.
@@ -729,6 +729,23 @@ esp_err_t app_ble_set_adv_low_duty(bool low_duty) {
         ble_spp_server_advertise();
     }
     return ESP_OK;
+}
+
+esp_err_t app_ble_set_adv_low_duty(bool low_duty) {
+    if (s_adv_low_duty == low_duty) {
+        return ESP_OK;
+    }
+    s_adv_low_duty = low_duty;
+    return adv_duty_changed();
+}
+
+esp_err_t app_ble_set_adv_fast_hold(bool hold) {
+    if (s_adv_fast_hold == hold) {
+        return ESP_OK;
+    }
+    s_adv_fast_hold = hold;
+    // nothing to restart while power save is off: advertising is fast already
+    return s_adv_low_duty ? adv_duty_changed() : ESP_OK;
 }
 
 /**

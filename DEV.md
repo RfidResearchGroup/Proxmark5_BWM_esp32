@@ -463,7 +463,7 @@ The module acts as a BLE Peripheral and runs an SPP (Serial Port Profile) server
 | Connection Mode | `BLE_GAP_CONN_MODE_UND` (undirected connectable) |
 | Discovery Mode | `BLE_GAP_DISC_MODE_GEN` (general discoverable) |
 | Advertising Duration | Infinite (`BLE_HS_FOREVER`); with power save on the fast phase is bounded to `ADV_FAST_DURATION_MS` (30 s), then restarted infinite at the slow interval |
-| Advertising Interval | Power save on (default): NimBLE's fast default (30-60 ms) for 30 s after boot, a disconnect or a power-save toggle, then 1022.5 ms (`ADV_SLOW_ITVL`) until something connects. Power save off: NimBLE's fast default throughout. Changes take effect at once. |
+| Advertising Interval | Power save on (default): NimBLE's fast default (30-60 ms) for 30 s after boot, a disconnect or a power-save toggle, then 417.5 ms (`ADV_SLOW_ITVL`) until something connects. Power save off, or the host's `APP_CMD_SET_BLE_ADV_FAST` (4025) held: NimBLE's fast default throughout. Changes take effect at once. |
 | Preferred MTU | `CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU` (config item) |
 | Preferred PHY | 2M PHY when both sides support it |
 
@@ -1607,6 +1607,7 @@ enable(u8/1B) + keep_idle(i32/4B LE) + keep_interval(i32/4B LE) + keep_count(i32
 | 4022 | `STOP_BLE_SPP` | (empty) |
 | 4023 | `SET_BLE_ENABLE` | `uint8_t` 0=off 1=on -> `uint8_t` stored state. Persisted (`app_sys/ble_en`, default on); starts or stops the stack at once. Off = radio silent, nothing can connect, the host is reachable over USB/WiFi only. Unlike 4021/4022 it survives a reboot. |
 | 4024 | `GET_BLE_ENABLE` | (empty) -> `uint8_t` 0=off 1=on |
+| 4025 | `SET_BLE_ADV_FAST` | `uint8_t` 0=release 1=hold -> `uint8_t` applied state. While held, advertising stays at NimBLE's fast default whatever power save says; on release the two-phase advertising restarts with its fast phase. Not persisted; releases itself 180 s after the last hold. The PM5 holds it while on USB power and refreshes it every 60 s. Older module firmware answers with a command error (section 4.6). |
 
 **BLE TX power types**:
 
@@ -1986,9 +1987,9 @@ Send: APP_CMD_SET_TO_WIFI_FORWARD_MODE (2001) + 0x04 (MQTT Client)
 | 2400~2412 | UDP Server | 13 |
 | 2500~2512 | UDP Client | 13 |
 | 2600~2655 | MQTT Client | 56 |
-| 4000~4024 | BLE | 25 |
+| 4000~4025 | BLE | 26 |
 | 5000~5002 | Passthrough | 3 |
-| **Total** | | **223** |
+| **Total** | | **224** |
 
 ## Appendix B: Broadcast Type Quick Reference
 
