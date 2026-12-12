@@ -69,6 +69,7 @@ This firmware runs on an ESP32-C2 (ESP8684) module as a BLE/WiFi wireless expans
 | `app_wifi_netif_cfg/` | WiFi network interface configuration (IP/DHCP/hostname) |
 | `app_wifi_sntp/` | SNTP time synchronization service |
 | `app_tcp_server/` | TCP server (listen port, receive client connections) |
+| `app_ws_server/` | WebSocket server (binary frames, HMAC-SHA256 login) for browser and app clients |
 | `app_tcp_client/` | TCP client (connect to a remote server) |
 | `app_udp_server/` | UDP server (listen port, supports fixed peer address) |
 | `app_udp_client/` | UDP client (connect to a remote server) |
@@ -127,8 +128,9 @@ When the module is in `WIFI_FUNCTION_MODE_WIFI_FORWARD` mode, the following prot
 | `WIFI_FORWARD_UDP_SERVER` (2) | UDP server | 2400 |
 | `WIFI_FORWARD_UDP_CLIENT` (3) | UDP client | 2500 |
 | `WIFI_FORWARD_MQTT_CLIENT` (4) | MQTT client | 2600 |
+| `WIFI_FORWARD_WS_SERVER` (5) | WebSocket server | 2700 |
 
-> **Source**: `main/main.c:56-63` (`wifi_forward_type_t`)
+> **Source**: `main/main.c` (`wifi_forward_type_t`)
 
 ---
 
@@ -1579,7 +1581,69 @@ enable(u8/1B) + keep_idle(i32/4B LE) + keep_interval(i32/4B LE) + keep_count(i32
 | 10 | MQTT over WebSocket Secure (TLS, validate server and provide client certificate) |
 | 11 | MQTT over WebSocket Secure (TLS, PSK) |
 
-### 9.11 BLE Commands (4000~)
+### 9.11 WebSocket Server Commands (2700~)
+
+The WebSocket server carries the same byte stream as the TCP server, in binary
+frames, for browser and app clients. It is the `WIFI_FORWARD_WS_SERVER` (5)
+forward type: select it with `APP_CMD_SET_TO_WIFI_FORWARD_MODE`, after which the
+commands below work. Settings are saved. Port and path apply at the next start
+(their GET commands return the saved value); login on/off applies to the next
+client. Default endpoint: `ws://<module-ip>:81/pm5`, advertised over mDNS as
+`_pm5-ws._tcp` with TXT records `path` and `auth`.
+
+| Command Code | Name | Payload |
+|--------|------|---------|
+| 2700 | `GET_WS_SERVER_STATUS` | (empty) -> `uint8_t` state: 0 stopped, 1 listening, 2 client connecting (not logged in), 3 client logged in |
+| 2701 | `START_WS_SERVER` | (empty); fails with `ESP_ERR_INVALID_STATE` while login is on and no key is set |
+| 2702 | `STOP_WS_SERVER` | (empty) |
+| 2703 | `SET_WS_SERVER_PORT` | `uint16_t` port (LE), 1..32767, default 81 |
+| 2704 | `GET_WS_SERVER_PORT` | (empty) -> `uint16_t` port (LE) |
+| 2705 | `SET_WS_SERVER_PATH` | string starting with `/`, max 32 chars, default `/pm5` |
+| 2706 | `GET_WS_SERVER_PATH` | (empty) -> string |
+| 2707 | `SET_WS_SERVER_AUTH_ENABLE` | `uint8_t` 0/1, default 1; turning it on fails with `ESP_ERR_INVALID_STATE` while no key is set |
+| 2708 | `GET_WS_SERVER_AUTH_ENABLE` | (empty) -> `uint8_t` |
+| 2709 | `SET_WS_SERVER_AUTH_KEY` | 16..64 key bytes. Write-only: no command reads it back |
+| 2710 | `GET_WS_SERVER_AUTH_KEY_SET` | (empty) -> `uint8_t` 1 if a key is set |
+
+**Login.** With login on (the default) a client must answer a challenge before any
+data moves. Any web page open in the user's browser can try to open a WebSocket to
+the module's LAN address, so the link must not be usable without the key.
+
+```
+server -> client  "PM5A" | version(u8, 1) | nonce(16B) | max_frame(u16 LE)
+client -> server  HMAC-SHA256(key, nonce)            32 bytes, one binary frame
+server -> client  "PM5K"                             then data flows both ways
+```
+
+A wrong answer closes with code 1008, no answer within 5 s closes the link, a text
+frame closes with 1003, a frame over `max_frame` (the UART payload size) closes with
+1009, and a second client while one is connected is refused with 1013. A plain
+HTTP request to the path (no WebSocket upgrade) gets `400` and is closed. The link
+state broadcast (`APP_BROADCAST_LINK_STATE`, WiFi byte) reports 1 only once a
+client has logged in.
+
+**Clients.** `tools/bwm_ws_client.py` logs in and bridges the link to a local TCP
+port, so the stock client runs over it: `pm3 -p tcp:localhost:7891`. In a browser,
+compute the answer with WebCrypto:
+
+```js
+const ws = new WebSocket("ws://pm5.local:81/pm5"); ws.binaryType = "arraybuffer";
+ws.onmessage = async (ev) => {          // first message: the challenge
+  const nonce = new Uint8Array(ev.data, 5, 16);
+  const k = await crypto.subtle.importKey("raw", keyBytes, {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
+  ws.send(await crypto.subtle.sign("HMAC", k, nonce));
+  ws.onmessage = /* expect "PM5K", then data */;
+};
+```
+
+**Limits.** Traffic is not encrypted (`ws://`): the login keeps others from using
+the link, not from reading it on the WiFi network. A page served over `https://`
+cannot open a `ws://` link (browser mixed-content rule); open the page from a local
+file or plain `http://`, or use a native app. The server keeps three sockets open
+at most. A connection that is opened but never sends a request holds one until
+it closes, so a few such connections on the LAN can lock the client out.
+
+### 9.12 BLE Commands (4000~)
 
 | Command Code | Name | Payload |
 |--------|------|---------|
