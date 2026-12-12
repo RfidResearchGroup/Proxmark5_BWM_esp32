@@ -92,8 +92,9 @@ The build writes the `.sha512.txt` next to the image. `pm5 bwm upgrade` refuses 
 image without a matching one, so keep the two together when you copy the image.
 
 > This is the **app** image (starts with `0xE9`, ESP32-C2 `chip_id 0x000C`).
-> It is what OTA and `app_a`/`app_b` expect — **not** the combined/merged
-> `*-merged.bin` that esptool writes at offset 0x0. `pm5 bwm upgrade` validates
+> It is what OTA and `app_a`/`app_b` expect — **not** the all-in-one
+> `proxmark5_bwm_allinone.bin` (bootloader + partition table + app, from the
+> release page) that esptool writes at offset 0x0. `pm5 bwm upgrade` validates
 > this and refuses anything else.
 
 Optional: set a meaningful version string so `hw status` shows something other
