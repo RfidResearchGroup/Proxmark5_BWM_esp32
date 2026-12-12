@@ -959,6 +959,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
             }
             ota_power_hold(true);   // restart the idle timeout after the erase
             app_uart_send_response(cmd, NULL, 0);
+            app_ota_erase_ahead();
             break;
         }
 
@@ -975,6 +976,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
                 break;
             }
             app_uart_send_response(cmd, NULL, 0);
+            app_ota_erase_ahead();
             break;
         }
 

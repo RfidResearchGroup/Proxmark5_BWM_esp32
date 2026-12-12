@@ -730,6 +730,7 @@ Host                              Module
 - **Size must match**: At `OTA_END`, the total written size must equal the size declared in `OTA_BEGIN`.
 - **BEGIN must come first**: Calling `OTA_WRITE` before `OTA_BEGIN` returns `ESP_ERR_INVALID_STATE`.
 - **No overflow allowed**: If the cumulative written size exceeds the declared total size, return `ESP_ERR_INVALID_SIZE`.
+- **Erase as you write**: `OTA_BEGIN` erases only the first 64 KB block. After acking `OTA_BEGIN` or an `OTA_WRITE`, the module erases the next 64 KB block (about 130 ms) while the host sends the next chunk, keeping one block ahead. Up to V9, `OTA_BEGIN` erased the whole image (about 2.4 s for 1.1 MB), long enough to drop a BLE link.
 
 > **Source**: `components/app_ota_ops/app_ota_ops.c`
 

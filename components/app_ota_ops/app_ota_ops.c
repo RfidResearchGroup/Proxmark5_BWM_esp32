@@ -9,11 +9,15 @@
 #include "esp_partition.h"
 
 
+// Erase ahead in 64 KB flash blocks, each one short stall, not the whole image in OTA_BEGIN
+#define APP_OTA_ERASE_BLOCK (64 * 1024)
+
 typedef struct {
     esp_ota_handle_t handle;
     const esp_partition_t *partition;
     uint32_t total_size;
     uint32_t written_size;
+    uint32_t erased_size;
     bool active;
 } app_ota_ctx_t;
 
@@ -79,9 +83,18 @@ esp_err_t app_ota_begin(uint32_t firmware_size) {
         return ESP_ERR_NOT_FOUND;
     }
 
-    // Call esp_ota_begin to start OTA, pass target partition info and firmware size, function returns OTA handle for subsequent writes
+    // esp_ota_begin() only sees the first block, so check the whole image fits here
+    if (firmware_size > partition->size) {
+        ESP_LOGE(TAG, "firmware size %" PRIu32 " exceeds partition %s (%" PRIu32 ")", firmware_size, partition->label, partition->size);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    // Call esp_ota_begin to start OTA, pass target partition info and the size to erase now, function returns OTA handle for subsequent writes
+    // Only the first block: erasing the whole image here blocked for ~2.4 s, longer than a
+    // 2 s BLE supervision timeout. app_ota_erase_ahead() erases the rest, a block ahead.
+    uint32_t erase_now = (firmware_size < APP_OTA_ERASE_BLOCK) ? firmware_size : APP_OTA_ERASE_BLOCK;
     esp_ota_handle_t ota_handle = 0;
-    err = esp_ota_begin(partition, firmware_size, &ota_handle);
+    err = esp_ota_begin(partition, erase_now, &ota_handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
         return err;
@@ -92,10 +105,34 @@ esp_err_t app_ota_begin(uint32_t firmware_size) {
     s_ota_ctx.partition = partition;
     s_ota_ctx.total_size = firmware_size;
     s_ota_ctx.written_size = 0;
+    s_ota_ctx.erased_size = (erase_now + partition->erase_size - 1) / partition->erase_size * partition->erase_size;
     s_ota_ctx.active = true;
 
     ESP_LOGI(TAG, "OTA begin on partition %s, size=%" PRIu32, partition->label, firmware_size);
     return ESP_OK;
+}
+
+// Erase the next block of the target partition
+static esp_err_t app_ota_erase_next_block(void) {
+    uint32_t n = s_ota_ctx.partition->size - s_ota_ctx.erased_size;
+    n = (n < APP_OTA_ERASE_BLOCK) ? n : APP_OTA_ERASE_BLOCK;
+    esp_err_t err = esp_partition_erase_range(s_ota_ctx.partition, s_ota_ctx.erased_size, n);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_partition_erase_range failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    s_ota_ctx.erased_size += n;
+    return ESP_OK;
+}
+
+void app_ota_erase_ahead(void) {
+    if ((s_ota_ctx.active == false) || (s_ota_ctx.erased_size >= s_ota_ctx.total_size)) {
+        return;
+    }
+    // keep one block erased ahead of the writes
+    if (s_ota_ctx.erased_size - s_ota_ctx.written_size < APP_OTA_ERASE_BLOCK) {
+        (void)app_ota_erase_next_block();   // a failure shows again in app_ota_write()
+    }
 }
 
 /**
@@ -121,8 +158,16 @@ esp_err_t app_ota_write(const uint8_t *data, size_t length) {
                  s_ota_ctx.written_size, (unsigned int)length, s_ota_ctx.total_size);
         return ESP_ERR_INVALID_SIZE;
     }
+    // Normally app_ota_erase_ahead() got here first; begin erased only the first block
+    esp_err_t err;
+    while (s_ota_ctx.erased_size < s_ota_ctx.written_size + length) {
+        err = app_ota_erase_next_block();
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
     // Call esp_ota_write to write the chunk to the target partition
-    esp_err_t err = esp_ota_write(s_ota_ctx.handle, data, length);
+    err = esp_ota_write(s_ota_ctx.handle, data, length);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
         return err;
