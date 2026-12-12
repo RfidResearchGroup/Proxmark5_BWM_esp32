@@ -59,7 +59,7 @@
 #define BLE_ITVL_FAST_COMPAT_MIN        12      // 15 ms
 #define BLE_ITVL_FAST_COMPAT_MAX        24      // 30 ms
 #define BLE_LINK_IDLE_LATENCY           12      // events the BWM may skip while idle
-#define BLE_SUPERVISION_TIMEOUT         200     // 2 s (Apple minimum), in 10 ms units
+#define BLE_SUPERVISION_TIMEOUT         400     // 4 s (Apple: 2-6 s), in 10 ms units
 #define BLE_LINK_IDLE_US                (5 * 1000 * 1000)
 #define BLE_LINK_TICK_US                (1000 * 1000)
 
