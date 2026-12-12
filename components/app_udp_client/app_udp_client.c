@@ -28,6 +28,8 @@
 #define DEFAULT_LOCAL_PORT              0       // 0 means the system auto-assigns a local port
 #define DEFAULT_IP_MODE                 0       // 0: IPv4, 1: IPv6
 #define DEFAULT_SO_SNDTIMEO_VALUE       -1      // -1 means wait indefinitely
+// Largest datagram sent: fits one Ethernet frame, so no IP fragments (WSL2 NAT drops them)
+#define UDP_CLIENT_MAX_DATAGRAM         1400
 
 
 typedef struct {
@@ -401,16 +403,20 @@ esp_err_t app_udp_client_send(uint8_t *data, size_t length) {
     // get_port_from_sockaddr_storage(&target_port, &target_addr);
     // ESP_LOGI(TAG, "Target server port for sending: %d", target_valid ? target_port : 0);
 
-    // Execute send
-    ssize_t written = sendto(s_ctx->socket_client_handle, data, length, 0, (struct sockaddr *)&target_addr, target_addr.s2_len);
-    if (written < 0) {
-        ESP_LOGE(TAG, "Sendto error: errno %d", errno);
-        return ESP_FAIL;
-    }
+    // Execute send; the peer reads a byte stream, so a frame may span datagrams
+    for (size_t pos = 0; pos < length;) {
+        size_t chunk = MIN(length - pos, UDP_CLIENT_MAX_DATAGRAM);
+        ssize_t written = sendto(s_ctx->socket_client_handle, data + pos, chunk, 0, (struct sockaddr *)&target_addr, target_addr.s2_len);
+        if (written < 0) {
+            ESP_LOGE(TAG, "Sendto error: errno %d", errno);
+            return ESP_FAIL;
+        }
 
-    if ((size_t)written != length) {
-        ESP_LOGE(TAG, "Sendto partial write: expect %u, actual %d", (unsigned int)length, (int)written);
-        return ESP_FAIL;
+        if ((size_t)written != chunk) {
+            ESP_LOGE(TAG, "Sendto partial write: expect %u, actual %d", (unsigned int)chunk, (int)written);
+            return ESP_FAIL;
+        }
+        pos += chunk;
     }
 
     ESP_LOGI(TAG, "Sent %u bytes to server.", (unsigned int)length);
