@@ -24,6 +24,8 @@
 #define DEFAULT_SERVER_PORT             7892
 #define DEFAULT_IP_MODE                 0
 #define DEFAULT_SO_SNDTIMEO_VALUE       -1
+// Largest datagram sent: fits one Ethernet frame, so no IP fragments (WSL2 NAT drops them)
+#define UDP_SERVER_MAX_DATAGRAM         1400
 
 
 typedef struct {
@@ -434,18 +436,23 @@ esp_err_t app_udp_server_send(uint8_t *data, size_t length) {
         return ESP_ERR_NOT_FOUND;
     }
 
-    ssize_t written = sendto(s_ctx->socket_server_handle, data, length, 0, 
-        (struct sockaddr *)&s_ctx->client_addr_inst, s_ctx->client_addr_inst.s2_len);
-    if (written < 0) {
-        ESP_LOGE(TAG, "Sendto error: errno %d", errno);
-        xSemaphoreGive(s_ctx->mutex_client_addr);
-        return ESP_FAIL;
-    }
+    // The peer reads a byte stream, so a frame may span datagrams
+    for (size_t pos = 0; pos < length;) {
+        size_t chunk = MIN(length - pos, UDP_SERVER_MAX_DATAGRAM);
+        ssize_t written = sendto(s_ctx->socket_server_handle, data + pos, chunk, 0,
+            (struct sockaddr *)&s_ctx->client_addr_inst, s_ctx->client_addr_inst.s2_len);
+        if (written < 0) {
+            ESP_LOGE(TAG, "Sendto error: errno %d", errno);
+            xSemaphoreGive(s_ctx->mutex_client_addr);
+            return ESP_FAIL;
+        }
 
-    if ((size_t)written != length) {
-        xSemaphoreGive(s_ctx->mutex_client_addr);
-        ESP_LOGE(TAG, "Sendto partial write: expect %u, actual %d", (unsigned int)length, (int)written);
-        return ESP_FAIL;
+        if ((size_t)written != chunk) {
+            xSemaphoreGive(s_ctx->mutex_client_addr);
+            ESP_LOGE(TAG, "Sendto partial write: expect %u, actual %d", (unsigned int)chunk, (int)written);
+            return ESP_FAIL;
+        }
+        pos += chunk;
     }
 
     xSemaphoreGive(s_ctx->mutex_client_addr);
