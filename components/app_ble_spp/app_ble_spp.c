@@ -1032,6 +1032,18 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
         // Encryption has been enabled or disabled for this connection.
         if (event->enc_change.status == 0) {
             ESP_LOGI(TAG, "connection encrypted!");
+            // NimBLE completes a Just Works bond even with sm_mitm set, and the SPP
+            // characteristic is AUTHEN-gated, so the link ends up bonded but unusable.
+            // Reject here, where pairing can still fail visibly.
+            rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
+            if (rc == 0 && s_ctx->bonding &&
+                desc.sec_state.encrypted && !desc.sec_state.authenticated) {
+                ESP_LOGW(TAG,
+                         "unauthenticated (Just Works) pairing while a passkey is required; rejecting");
+                ble_store_util_delete_peer(&desc.peer_id_addr);
+                ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_AUTH_FAIL);
+                return 0;
+            }
         } else {
             app_ble_log_enc_status(event->enc_change.status);
             // When bonding is disabled: the phone may hold a saved LTK and try to resume
