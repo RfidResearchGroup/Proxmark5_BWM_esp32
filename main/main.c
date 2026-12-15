@@ -3939,9 +3939,15 @@ static void app_nvs_flash_load(void) {
     // ----------------------------- Load WiFi forward type configuration -----------------------------
     int fwd_type = WIFI_FORWARD_TCP_SERVER;
     err = settings_wifi_forward_type_load(&fwd_type, wifi_forward_type);
-    if (err == ESP_OK) {
+    if (err == ESP_OK && fwd_type >= 0 && fwd_type < WIFI_FORWARD_TYPE_MAX) {
         wifi_forward_type = (wifi_forward_type_t)fwd_type;
         ESP_LOGI(TAG, "Loaded wifi forward type from NVS: %d", fwd_type);
+    } else if (err == ESP_OK) {
+        // a newer firmware saved a type this build doesn't have; NVS is left as is
+        ESP_LOGW(TAG, "Unknown wifi forward type %d in NVS, WiFi forwarding stays off", fwd_type);
+        if (g_wifi_function_mode == WIFI_FUNCTION_MODE_WIFI_FORWARD) {
+            g_wifi_function_mode = WIFI_FUNCTION_MODE_WIFI_DISABLE;
+        }
     }
 
     // ----------------------------- Load WiFi TX power configuration -----------------------------
