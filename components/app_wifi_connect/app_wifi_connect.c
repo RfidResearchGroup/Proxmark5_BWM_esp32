@@ -11,6 +11,8 @@
 #include "app_wifi_connect.h"
 #include "app_rtos_task.h"
 #include "app_nvs_rw.h"
+#include "esp_netif_net_stack.h"
+#include "lwip/etharp.h"
 
 
 // Publish following events on successful connection or disconnection
@@ -30,6 +32,11 @@
 // the disconnect callback may be inside app_mqtt_stop(), and a force-delete there
 // leaves the MQTT locks held and deadlocks the next start.
 #define WIFI_CONNECT_TASK_EXIT_TIMEOUT_MS   (12000)
+// While connected, ARP the gateway: the AP can drop the station without a deauth.
+// Replies keep the gateway's ARP entry; without them lwIP drops it after ARP_MAXAGE (300 s).
+#define WIFI_LINK_CHECK_INTERVAL_MS         (30000)
+#define WIFI_LINK_CHECK_MAX_MISSES          (2)
+#define WIFI_LINK_ARP_WAIT_MS               (1000)
 
 // Define standard max length, consistent with array size
 #define WIFI_SSID_MAX_LEN       sizeof(((wifi_config_t *)0)->sta.ssid)
@@ -153,6 +160,12 @@ static void ip_event_handler(void* arg, esp_event_base_t event_base, int32_t eve
             }
             break;
         }
+
+        case IP_EVENT_STA_LOST_IP: {
+            ESP_LOGW(TAG, "lost ip");
+            s_ctx->wifi_got_ip = false;
+            break;
+        }
         
         default:
             break;
@@ -169,6 +182,50 @@ static void notify_disconnect(bool *firstRun) {
         *firstRun = false;
         s_ctx->callback_disconnect();
     }
+}
+
+typedef struct {
+    ip4_addr_t ip;
+    bool send;
+    bool found;
+} arp_probe_t;
+
+static esp_err_t arp_probe_cb(void *ctx) {
+    arp_probe_t *p = (arp_probe_t *)ctx;
+    struct netif *nif = (struct netif *)esp_netif_get_netif_impl(s_ctx->sta_netif);
+    if (nif == NULL) {
+        return ESP_FAIL;
+    }
+    if (p->send) {
+        return (etharp_request(nif, &p->ip) == ERR_OK) ? ESP_OK : ESP_FAIL;
+    }
+    struct eth_addr *eth;
+    const ip4_addr_t *ip;
+    p->found = (etharp_find_addr(nif, &p->ip, &eth, &ip) >= 0);
+    return ESP_OK;
+}
+
+/**
+ * @brief Send an ARP request to the gateway, then look for its ARP entry
+ *
+ * @return 1 entry present, 0 aged out, -1 could not probe
+ */
+static int gateway_arp_check(void) {
+    esp_netif_ip_info_t info;
+    if ((esp_netif_get_ip_info(s_ctx->sta_netif, &info) != ESP_OK) || (info.gw.addr == 0)) {
+        return -1;
+    }
+    arp_probe_t p = { .send = true };
+    ip4_addr_set_u32(&p.ip, info.gw.addr);
+    if (esp_netif_tcpip_exec(arp_probe_cb, &p) != ESP_OK) {
+        return -1;
+    }
+    vTaskDelay(pdMS_TO_TICKS(WIFI_LINK_ARP_WAIT_MS));
+    p.send = false;
+    if (esp_netif_tcpip_exec(arp_probe_cb, &p) != ESP_OK) {
+        return -1;
+    }
+    return p.found ? 1 : 0;
 }
 
 /**
@@ -258,14 +315,28 @@ static void wifi_connect_task(void *pvParameters) {
             case APP_WIFI_CONNECTED: {
                 // Below waiting for WiFi disconnect or stop event can trigger disconnect callback only once
                 bool cbk_first_run = true;
-                // When connected, this task just needs to blocking wait for disconnect or stop connection events, nothing else to do
-                EventBits_t bits = xEventGroupWaitBits(
-                    s_ctx->wifi_event_group,
-                    WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT, 
-                    pdTRUE, 
-                    pdFALSE, 
-                    portMAX_DELAY
-                );
+                uint8_t misses = 0;
+                EventBits_t bits;
+                do {
+                    bits = xEventGroupWaitBits(
+                        s_ctx->wifi_event_group,
+                        WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT,
+                        pdTRUE,
+                        pdFALSE,
+                        pdMS_TO_TICKS(WIFI_LINK_CHECK_INTERVAL_MS)
+                    ) & (WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT);
+                    if ((bits == 0) && s_ctx->wifi_got_ip) {
+                        int res = gateway_arp_check();
+                        if (res > 0) {
+                            misses = 0;
+                        } else if ((res == 0) && (++misses >= WIFI_LINK_CHECK_MAX_MISSES)) {
+                            ESP_LOGW(TAG, "gateway not answering ARP, leaving the AP to rejoin");
+                            misses = 0;
+                            // WIFI_EVENT_STA_DISCONNECTED follows and ends this wait
+                            esp_wifi_disconnect();
+                        }
+                    }
+                } while (bits == 0);
                 if (bits & WIFI_DISCONNECTED_BIT) {
                     // State machine returns to waiting for reconnection state, this task will re-initiate connection
                     s_ctx->wifi_connect_state = APP_WIFI_RECONNECT_WAIT;
@@ -460,6 +531,11 @@ esp_err_t app_wifi_connect_init(void) {
         return err;
     }
     err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &ip_event_handler, NULL, NULL);
+    if (err != ESP_OK) {
+        cleanup_on_init_failure();
+        return err;
+    }
+    err = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_LOST_IP, &ip_event_handler, NULL, NULL);
     if (err != ESP_OK) {
         cleanup_on_init_failure();
         return err;
