@@ -66,7 +66,42 @@ esp_err_t app_wifi_mdns_set_hostname(const char *hostname) {
     return set_names(hostname);
 }
 
+esp_err_t app_wifi_mdns_service_add(const char *type, const char *proto, uint16_t port,
+                                    const char *path, const char *auth) {
+    if (!s_started) {
+        return ESP_OK;
+    }
+    if (!type || !proto || !path || !auth) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (mdns_service_exists(type, proto, NULL)) {
+        mdns_service_remove(type, proto);
+    }
+    mdns_txt_item_t txt[] = {
+        { "path", path },
+        { "auth", auth },
+    };
+    esp_err_t err = mdns_service_add(NULL, type, proto, port, txt, sizeof(txt) / sizeof(txt[0]));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "service add %s.%s: %s", type, proto, esp_err_to_name(err));
+    }
+    return err;
+}
+
+void app_wifi_mdns_service_remove(const char *type, const char *proto) {
+    if (s_started && type && proto && mdns_service_exists(type, proto, NULL)) {
+        mdns_service_remove(type, proto);
+    }
+}
+
 #else
+
+esp_err_t app_wifi_mdns_service_add(const char *type, const char *proto, uint16_t port,
+                                    const char *path, const char *auth) {
+    (void)type; (void)proto; (void)port; (void)path; (void)auth;
+    return ESP_OK;
+}
+void app_wifi_mdns_service_remove(const char *type, const char *proto) { (void)type; (void)proto; }
 
 esp_err_t app_wifi_mdns_start(const char *hostname) { (void)hostname; return ESP_OK; }
 esp_err_t app_wifi_mdns_set_hostname(const char *hostname) { (void)hostname; return ESP_OK; }
