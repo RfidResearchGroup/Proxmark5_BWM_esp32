@@ -516,7 +516,7 @@ esp_err_t app_wifi_connect_start(void) {
         return err; // WiFi startup failed means mode may be wrong or some parameters misconfigured, developer needs to check
     }
     // After WiFi startup, need to start connection task, in connection task call esp_wifi_connect as needed to connect
-    xTaskCreate(wifi_connect_task, "wifiConnTask", 4096, s_ctx, 8, &s_ctx->connect_task_handle);
+    xTaskCreate(wifi_connect_task, "wifiConnTask", 2560, s_ctx, 8, &s_ctx->connect_task_handle);
     if (s_ctx->connect_task_handle == NULL) {
         s_ctx->connect_task_running = false;
         esp_wifi_stop(); // Failed to create connection task, we need to close wifi
