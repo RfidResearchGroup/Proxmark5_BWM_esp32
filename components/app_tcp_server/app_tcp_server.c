@@ -36,7 +36,7 @@
 // LOG tag
 #define TAG                             "tcp_server"
 // Default port for TCP server socket binding
-#define DEFAULT_SERVER_PORT             7891
+#define DEFAULT_SERVER_PORT             18888   // the pm3 client's default
 // Keep-alive idle enable flag
 #define DEFAULT_KEEPALIVE_ENABLE        1  // TCP keep-alive enable for Server is true required
 // Keep-alive idle time

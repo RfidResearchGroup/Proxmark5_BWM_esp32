@@ -21,7 +21,7 @@
 #define KEY_UDP_CLIENT_PORT            "udp_cli_port"
 
 #define TAG                             "udp_server"
-#define DEFAULT_SERVER_PORT             7892
+#define DEFAULT_SERVER_PORT             18888   // the pm3 client's default
 #define DEFAULT_IP_MODE                 0
 #define DEFAULT_SO_SNDTIMEO_VALUE       -1
 // Largest datagram sent: fits one Ethernet frame, so no IP fragments (WSL2 NAT drops them)
