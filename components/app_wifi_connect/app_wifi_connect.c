@@ -164,6 +164,10 @@ static void ip_event_handler(void* arg, esp_event_base_t event_base, int32_t eve
         case IP_EVENT_STA_LOST_IP: {
             ESP_LOGW(TAG, "lost ip");
             s_ctx->wifi_got_ip = false;
+            // rejoin, the link check can't probe without an IP
+            if ((s_ctx->wifi_connect_state == APP_WIFI_CONNECTED) && (s_ctx->reconnect_interval > 0)) {
+                esp_wifi_disconnect();
+            }
             break;
         }
         
@@ -184,6 +188,9 @@ static void notify_disconnect(bool *firstRun) {
     }
 }
 
+// a gateway that never answered ARP is not counted against the link
+static uint32_t s_gw_seen;
+
 typedef struct {
     ip4_addr_t ip;
     bool send;
@@ -196,11 +203,21 @@ static esp_err_t arp_probe_cb(void *ctx) {
     if (nif == NULL) {
         return ESP_FAIL;
     }
-    if (p->send) {
-        return (etharp_request(nif, &p->ip) == ERR_OK) ? ESP_OK : ESP_FAIL;
-    }
     struct eth_addr *eth;
     const ip4_addr_t *ip;
+    if (p->send) {
+        // drop the cached entry so only a fresh reply recreates it
+#if ETHARP_SUPPORT_STATIC_ENTRIES
+        if (etharp_find_addr(nif, &p->ip, &eth, &ip) >= 0) {
+            struct eth_addr mac = *eth;
+            etharp_add_static_entry(&p->ip, &mac);
+            etharp_remove_static_entry(&p->ip);
+        }
+#else
+        etharp_cleanup_netif(nif);
+#endif
+        return (etharp_request(nif, &p->ip) == ERR_OK) ? ESP_OK : ESP_FAIL;
+    }
     p->found = (etharp_find_addr(nif, &p->ip, &eth, &ip) >= 0);
     return ESP_OK;
 }
@@ -208,13 +225,14 @@ static esp_err_t arp_probe_cb(void *ctx) {
 /**
  * @brief Send an ARP request to the gateway, then look for its ARP entry
  *
- * @return 1 entry present, 0 aged out, -1 could not probe
+ * @return 1 gateway answered, 0 no answer, -1 could not probe
  */
-static int gateway_arp_check(void) {
+static int gateway_arp_check(uint32_t *gw) {
     esp_netif_ip_info_t info;
     if ((esp_netif_get_ip_info(s_ctx->sta_netif, &info) != ESP_OK) || (info.gw.addr == 0)) {
         return -1;
     }
+    *gw = info.gw.addr;
     arp_probe_t p = { .send = true };
     ip4_addr_set_u32(&p.ip, info.gw.addr);
     if (esp_netif_tcpip_exec(arp_probe_cb, &p) != ESP_OK) {
@@ -316,8 +334,6 @@ static void wifi_connect_task(void *pvParameters) {
                 // Below waiting for WiFi disconnect or stop event can trigger disconnect callback only once
                 bool cbk_first_run = true;
                 uint8_t misses = 0;
-                // a gateway that never answered ARP is not counted against the link
-                bool gw_seen = false;
                 EventBits_t bits;
                 do {
                     bits = xEventGroupWaitBits(
@@ -329,11 +345,13 @@ static void wifi_connect_task(void *pvParameters) {
                     ) & (WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT);
                     // with reconnect_interval 0 a disconnect is final, so don't cause one
                     if ((bits == 0) && s_ctx->wifi_got_ip && (s_ctx->reconnect_interval > 0)) {
-                        int res = gateway_arp_check();
+                        uint32_t gw = 0;
+                        int res = gateway_arp_check(&gw);
                         if (res > 0) {
-                            gw_seen = true;
+                            s_gw_seen = gw;
                             misses = 0;
-                        } else if ((res == 0) && gw_seen && (++misses >= WIFI_LINK_CHECK_MAX_MISSES)) {
+                        } else if ((res == 0) && (gw == s_gw_seen) && (++misses >= WIFI_LINK_CHECK_MAX_MISSES)
+                                   && (s_ctx->reconnect_interval > 0)) {
                             ESP_LOGW(TAG, "gateway not answering ARP, leaving the AP to rejoin");
                             misses = 0;
                             // WIFI_EVENT_STA_DISCONNECTED follows and ends this wait
