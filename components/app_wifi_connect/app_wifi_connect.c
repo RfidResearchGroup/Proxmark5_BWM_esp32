@@ -316,6 +316,8 @@ static void wifi_connect_task(void *pvParameters) {
                 // Below waiting for WiFi disconnect or stop event can trigger disconnect callback only once
                 bool cbk_first_run = true;
                 uint8_t misses = 0;
+                // a gateway that never answered ARP is not counted against the link
+                bool gw_seen = false;
                 EventBits_t bits;
                 do {
                     bits = xEventGroupWaitBits(
@@ -325,11 +327,13 @@ static void wifi_connect_task(void *pvParameters) {
                         pdFALSE,
                         pdMS_TO_TICKS(WIFI_LINK_CHECK_INTERVAL_MS)
                     ) & (WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT);
-                    if ((bits == 0) && s_ctx->wifi_got_ip) {
+                    // with reconnect_interval 0 a disconnect is final, so don't cause one
+                    if ((bits == 0) && s_ctx->wifi_got_ip && (s_ctx->reconnect_interval > 0)) {
                         int res = gateway_arp_check();
                         if (res > 0) {
+                            gw_seen = true;
                             misses = 0;
-                        } else if ((res == 0) && (++misses >= WIFI_LINK_CHECK_MAX_MISSES)) {
+                        } else if ((res == 0) && gw_seen && (++misses >= WIFI_LINK_CHECK_MAX_MISSES)) {
                             ESP_LOGW(TAG, "gateway not answering ARP, leaving the AP to rejoin");
                             misses = 0;
                             // WIFI_EVENT_STA_DISCONNECTED follows and ends this wait
