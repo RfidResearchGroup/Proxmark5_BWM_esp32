@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<!--
+-----------------------------------------------------------------------------
+ Copyright (C) Proxmark3 contributors. See AUTHORS.md for details.
+
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+
+ See LICENSE.txt for the text of the license.
+-----------------------------------------------------------------------------
+ Browser client for the BWM WebSocket forward server (app_ws_server).
+
+ Logs in (HMAC-SHA256 challenge, see bwm_ws_client.py) and talks the
+ Proxmark3 NG frame protocol to the PM5 over the link.
+
+ Open this file directly (file://) or from http://localhost: WebCrypto needs a
+ secure context, and an https:// page may not open a ws:// link.
+-----------------------------------------------------------------------------
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PM5 WebSocket client</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --text: #1c1f24;
+    --muted: #5d6673;
+    --line: #d9dde3;
+    --accent: #1f6feb;
+    --ok: #1a7f37;
+    --warn: #9a6700;
+    --err: #cf222e;
+    --console-bg: #0f1216;
+    --console-text: #d7dde5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --text: #e6edf3;
+      --muted: #8d96a0;
+      --line: #30363d;
+      --accent: #4493f8;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+      --console-bg: #010409;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  header {
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; margin: 0; }
+  header p { margin: 0; color: var(--muted); font-size: 13px; }
+  main {
+    display: grid;
+    grid-template-columns: 320px 1fr;
+    gap: 16px;
+    padding: 16px 20px;
+    height: calc(100vh - 54px);
+  }
+  @media (max-width: 800px) {
+    main { grid-template-columns: 1fr; height: auto; }
+    #console { min-height: 50vh; }
+  }
+  aside { display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 14px;
+  }
+  section h2 {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: .05em;
+    color: var(--muted);
+    margin: 0 0 10px;
+  }
+  label { display: block; font-size: 13px; margin: 8px 0 4px; }
+  input[type=text], input[type=password] {
+    width: 100%;
+    padding: 7px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+  .row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  button {
+    padding: 7px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  #state { font-size: 13px; margin-top: 12px; display: flex; align-items: center; gap: 8px; }
+  #dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+  #dot.ok { background: var(--ok); }
+  #dot.busy { background: var(--warn); }
+  #dot.err { background: var(--err); }
+  .term {
+    display: flex;
+    flex-direction: column;
+    background: var(--console-bg);
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    min-height: 0;
+  }
+  .term-bar {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 8px 12px;
+    border-bottom: 1px solid #ffffff1a;
+    color: #9aa4b1;
+    font-size: 12px;
+  }
+  .term-bar label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; }
+  .term-bar .spacer { flex: 1; }
+  .term-bar button { padding: 3px 9px; font-size: 12px; background: transparent; color: #c5ccd6; border-color: #ffffff2e; }
+  #console {
+    flex: 1;
+    margin: 0;
+    padding: 10px 12px;
+    overflow-y: auto;
+    color: var(--console-text);
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .c-info { color: #8ab4f8; }
+  .c-ok { color: #7ee787; }
+  .c-warn { color: #e3b341; }
+  .c-err { color: #ff7b72; }
+  .c-tx { color: #a5a5ff; }
+  .c-rx { color: #79c0ff; }
+  .c-dim { color: #7d8590; }
+  .a-b { font-weight: 700; }
+  .a-30 { color: #6e7681; } .a-31 { color: #ff7b72; } .a-32 { color: #7ee787; } .a-33 { color: #e3b341; }
+  .a-34 { color: #79c0ff; } .a-35 { color: #d2a8ff; } .a-36 { color: #56d4dd; } .a-37 { color: #e6edf3; }
+</style>
+</head>
+<body>
+<header>
+  <h1>PM5 WebSocket client</h1>
+  <p>Talks to the Proxmark3 firmware through the BWM's WebSocket server.</p>
+</header>
+<main>
+  <aside>
+    <section aria-labelledby="h-conn">
+      <h2 id="h-conn">Connection</h2>
+      <label for="url">Server URL</label>
+      <input id="url" type="text" value="ws://proxmark5.local:81/pm5" spellcheck="false" autocomplete="off">
+      <p class="hint"><code>pm5 bwm ws status</code> shows the URL.</p>
+      <label for="key">Login key (hex)</label>
+      <input id="key" type="password" spellcheck="false" autocomplete="off" placeholder="16..64 bytes; empty if login is off">
+      <div class="row">
+        <button id="connect" class="primary">Connect</button>
+        <button id="disconnect" disabled>Disconnect</button>
+      </div>
+      <div id="state" role="status" aria-live="polite"><span id="dot"></span><span id="state-text">Not connected</span></div>
+    </section>
+
+    <section aria-labelledby="h-cmd">
+      <h2 id="h-cmd">Commands</h2>
+      <div class="grid">
+        <button data-cmd="ping" disabled title="CMD_PING with 32 random bytes, checks the echo">Ping</button>
+        <button data-cmd="version" disabled title="CMD_VERSION">Version</button>
+        <button data-cmd="status" disabled title="CMD_STATUS, includes a short speed test">Status</button>
+        <button data-cmd="caps" disabled title="CMD_CAPABILITIES">Capabilities</button>
+        <button data-cmd="break" disabled title="CMD_BREAK_LOOP: stop a running operation">Break loop</button>
+      </div>
+    </section>
+
+    <section aria-labelledby="h-raw">
+      <h2 id="h-raw">Raw NG command</h2>
+      <label for="raw-cmd">Command (hex)</label>
+      <input id="raw-cmd" type="text" value="0109" spellcheck="false" autocomplete="off">
+      <label for="raw-data">Data (hex)</label>
+      <input id="raw-data" type="text" value="" spellcheck="false" autocomplete="off" placeholder="optional">
+      <p class="hint">Command IDs are in <code>include/pm3_cmd.h</code>.</p>
+      <div class="row"><button id="raw-send" disabled>Send</button></div>
+    </section>
+  </aside>
+
+  <div class="term">
+    <div class="term-bar">
+      <label><input id="show-frames" type="checkbox"> Show frames</label>
+      <span class="spacer"></span>
+      <button id="clear">Clear</button>
+    </div>
+    <pre id="console" aria-live="polite"></pre>
+  </div>
+</main>
+
+<script>
+'use strict';
+
+// ---- protocol constants (include/pm3_cmd.h) --------------------------------
+const CMD_MAGIC = 0x61334d50;        // "PM3a"
+const CMD_POST_MAGIC = 0x3361;       // "a3": the firmware skips the CRC check
+const RESP_MAGIC = 0x62334d50;       // "PM3b"
+const RESP_POST_MAGIC = 0x3362;      // "b3"
+const RESP_PRE_LEN = 10;             // magic, length:15|ng:1, status, reason, cmd
+const RESP_OLD_LEN = 544;            // PacketResponseOLD: cmd, 3 args, 512 bytes
+const PM3_CMD_DATA_SIZE = 4064;      // PM5
+
+const CMD = {
+  ACK: 0x00ff,
+  DEBUG_PRINT_STRING: 0x0100,
+  DEBUG_PRINT_INTEGERS: 0x0101,
+  DEBUG_PRINT_BYTES: 0x0102,
+  VERSION: 0x0107,
+  STATUS: 0x0108,
+  PING: 0x0109,
+  CAPABILITIES: 0x0112,
+  WTX: 0x0116,
+  BREAK_LOOP: 0x0118,
+  DOWNLOADED_BIGBUF: 0x0208,
+};
+
+const FLAG_LOG = 0x01, FLAG_NEWLINE = 0x02, FLAG_INPLACE = 0x04;
+
+const PM3_STATUS = {
+  0: 'PM3_SUCCESS', '-1': 'PM3_EUNDEF', '-2': 'PM3_EINVARG', '-3': 'PM3_EDEVNOTSUPP',
+  '-4': 'PM3_ETIMEOUT', '-5': 'PM3_EOPABORTED', '-6': 'PM3_ENOTIMPL', '-7': 'PM3_ERFTRANS',
+  '-8': 'PM3_EIO', '-9': 'PM3_EOVFLOW', '-10': 'PM3_ESOFT', '-11': 'PM3_EFLASH',
+  '-12': 'PM3_EMALLOC', '-13': 'PM3_EFILE', '-14': 'PM3_ENOTTY', '-15': 'PM3_EINIT',
+  '-16': 'PM3_EWRONGANSWER', '-17': 'PM3_EOUTOFBOUND', '-18': 'PM3_ECARDEXCHANGE',
+  '-19': 'PM3_EAPDU_ENCODEFAIL', '-20': 'PM3_EAPDU_FAIL', '-21': 'PM3_EFAILED',
+  '-22': 'PM3_EPARTIAL', '-23': 'PM3_ETEAROFF', '-24': 'PM3_ECRC', '-25': 'PM3_ESTATIC_NONCE',
+  '-26': 'PM3_ENOPACS', '-27': 'PM3_ELENGTH', '-28': 'PM3_ENOKEY', '-29': 'PM3_ECRYPTO',
+  '-30': 'PM3_ENOFILE', '-98': 'PM3_ENODATA', '-99': 'PM3_EFATAL',
+};
+
+// ---- login (app_ws_server.c, bwm_ws_client.py) -----------------------------
+const AUTH_CHALLENGE = [0x50, 0x4d, 0x35, 0x41];   // "PM5A"
+const AUTH_OK = [0x50, 0x4d, 0x35, 0x4b];          // "PM5K"
+const AUTH_VERSION = 1;
+const NONCE_LEN = 16;
+const AUTH_TIMEOUT_MS = 5000;
+const NO_LOGIN_WAIT_MS = 1000;   // without a key, wait this long for a challenge
+const DEFAULT_MAX_FRAME = 4096;
+
+const CLOSE_REASONS = {
+  1000: 'closed',
+  1003: 'server refused a text frame',
+  1006: 'connection lost, or the server could not be reached',
+  1008: 'login refused (wrong key, or login is on and no key is set)',
+  1009: 'frame too big',
+  1011: 'server error',
+  1013: 'another client is connected',
+};
+
+// ---- helpers ----------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, '0')).join(' ');
+const hex4 = (n) => '0x' + n.toString(16).padStart(4, '0');
+
+function parseHex(s) {
+  const clean = s.replace(/0x/gi, '').replace(/[\s:,-]/g, '');
+  if (clean.length % 2 || /[^0-9a-f]/i.test(clean)) {
+    return null;
+  }
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.substr(i * 2, 2), 16);
+  }
+  return out;
+}
+
+function sameBytes(a, b) {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+// CRC-A (ISO 14443-A), as compute_crc(CRC_14443_A)
+function crcA(u8, len) {
+  let crc = 0x6363;
+  for (let i = 0; i < len; i++) {
+    let b = u8[i] ^ (crc & 0xff);
+    b = (b ^ (b << 4)) & 0xff;
+    crc = ((crc >> 8) ^ (b << 8) ^ (b << 3) ^ (b >> 4)) & 0xffff;
+  }
+  return crc;
+}
+
+// ---- console ----------------------------------------------------------------
+const con = $('console');
+let inplaceLine = null;   // element a FLAG_INPLACE print may overwrite
+
+function scrollDown() {
+  con.scrollTop = con.scrollHeight;
+}
+
+// A normal line after an in-place one starts on its own line
+function endInplace() {
+  if (inplaceLine) {
+    inplaceLine.appendChild(document.createTextNode('\n'));
+    inplaceLine = null;
+  }
+}
+
+function log(text, cls) {
+  endInplace();
+  const span = document.createElement('span');
+  if (cls) {
+    span.className = cls;
+  }
+  span.textContent = text + '\n';
+  con.appendChild(span);
+  scrollDown();
+}
+
+// Device text with ANSI SGR colours (FLAG_ANSI prints, version string)
+function ansiToNodes(text) {
+  const frag = document.createDocumentFragment();
+  const re = /\x1b\[([0-9;]*)m/g;
+  let last = 0, classes = [], m;
+  const push = (s) => {
+    if (!s) return;
+    const span = document.createElement('span');
+    if (classes.length) span.className = classes.join(' ');
+    span.textContent = s;
+    frag.appendChild(span);
+  };
+  while ((m = re.exec(text)) !== null) {
+    push(text.slice(last, m.index));
+    last = re.lastIndex;
+    for (const code of (m[1] || '0').split(';').map(Number)) {
+      if (code === 0) classes = [];
+      else if (code === 1) classes.push('a-b');
+      else if (code >= 30 && code <= 37) classes = classes.filter((c) => !c.startsWith('a-3')).concat('a-' + code);
+      else if (code === 39) classes = classes.filter((c) => !c.startsWith('a-3'));
+    }
+  }
+  push(text.slice(last).replace(/\x1b\[[0-9;]*[A-Za-z]/g, ''));
+  return frag;
+}
+
+function deviceText(text, flags) {
+  if (flags & FLAG_INPLACE) {
+    if (!inplaceLine) {
+      inplaceLine = document.createElement('span');
+      con.appendChild(inplaceLine);
+    }
+    inplaceLine.replaceChildren(ansiToNodes(text.replace(/\r/g, '')));
+    scrollDown();
+    return;
+  }
+  endInplace();
+  const span = document.createElement('span');
+  span.appendChild(ansiToNodes((flags & FLAG_LOG ? '#db# ' : '') + text));
+  if (flags & (FLAG_LOG | FLAG_NEWLINE)) {
+    span.appendChild(document.createTextNode('\n'));
+  }
+  con.appendChild(span);
+  scrollDown();
+}
+
+// ---- connection state ---------------------------------------------------------
+let ws = null;
+let ready = false;
+let maxFrame = DEFAULT_MAX_FRAME;
+let rx = new Uint8Array(0);
+let authTimer = null;
+let userClosed = false;
+let pending = new Map();   // cmd -> { resolve, timer }
+
+function setState(text, kind) {
+  $('state-text').textContent = text;
+  $('dot').className = kind || '';
+}
+
+function setConnected(on) {
+  $('connect').disabled = on;
+  $('disconnect').disabled = !on;
+  $('url').disabled = on;
+  $('key').disabled = on;
+}
+
+function setReady(on) {
+  ready = on;
+  for (const b of document.querySelectorAll('[data-cmd], #raw-send')) {
+    b.disabled = !on;
+  }
+}
+
+async function connect() {
+  const url = $('url').value.trim();
+  const keyText = $('key').value.trim();
+  let key = null;
+
+  if (!/^wss?:\/\//i.test(url)) {
+    log('URL must start with ws:// or wss://', 'c-err');
+    return;
+  }
+  if (keyText) {
+    key = parseHex(keyText);
+    if (!key || key.length < 16 || key.length > 64) {
+      log('Key must be 16..64 bytes of hex', 'c-err');
+      return;
+    }
+    if (!window.crypto || !crypto.subtle) {
+      log('WebCrypto is not available here. Open this file directly (file://) or from http://localhost.', 'c-err');
+      return;
+    }
+  }
+  localStorage.setItem('pm5ws.url', url);
+
+  rx = new Uint8Array(0);
+  maxFrame = DEFAULT_MAX_FRAME;
+  userClosed = false;
+  setConnected(true);
+  setReady(false);
+  setState('Connecting…', 'busy');
+  log(`Connecting to ${url}`, 'c-info');
+
+  try {
+    ws = new WebSocket(url);
+  } catch (e) {
+    log(`Cannot open ${url}: ${e.message}`, 'c-err');
+    setConnected(false);
+    setState('Not connected', 'err');
+    return;
+  }
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = () => {
+    if (key) {
+      setState('Logging in…', 'busy');
+      authTimer = setTimeout(() => {
+        log('No login challenge from the server. Is login off? Then leave the key empty.', 'c-err');
+        ws.close();
+      }, AUTH_TIMEOUT_MS);
+    } else {
+      // The server sends its challenge right away when login is on
+      setState('Checking for login…', 'busy');
+      authTimer = setTimeout(() => {
+        log('Connected without login (login is off on the module)', 'c-warn');
+        linkUp();
+      }, NO_LOGIN_WAIT_MS);
+    }
+  };
+
+  ws.onmessage = async (ev) => {
+    if (typeof ev.data === 'string') {
+      log('Unexpected text message from the server', 'c-warn');
+      return;
+    }
+    const data = new Uint8Array(ev.data);
+    if (!ready && key) {
+      await handleLogin(data, key);
+      return;
+    }
+    if (!ready && !key && isChallenge(data)) {
+      clearTimeout(authTimer);
+      log('The server requires a login: enter the key and connect again', 'c-err');
+      ws.close(1000);
+      return;
+    }
+    receive(data);
+  };
+
+  ws.onerror = () => {
+    // onclose follows with the code
+  };
+
+  ws.onclose = (ev) => {
+    clearTimeout(authTimer);
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      p.resolve(null);
+    }
+    pending.clear();
+    // The module echoes our close without a code (1005)
+    const normal = ev.code === 1000 || userClosed;
+    const why = normal ? 'closed' : (CLOSE_REASONS[ev.code] || ev.reason || '');
+    log(`Disconnected (${ev.code}${why ? ': ' + why : ''})`, normal ? 'c-info' : 'c-err');
+    ws = null;
+    setReady(false);
+    setConnected(false);
+    setState('Not connected', normal ? '' : 'err');
+  };
+}
+
+function isChallenge(d) {
+  return d.length === 4 + 1 + NONCE_LEN + 2 && sameBytes(d.subarray(0, 4), AUTH_CHALLENGE);
+}
+
+async function handleLogin(data, key) {
+  if (sameBytes(data, AUTH_OK)) {
+    clearTimeout(authTimer);
+    log(`Logged in, max frame ${maxFrame} bytes`, 'c-ok');
+    linkUp();
+    return;
+  }
+  if (!isChallenge(data)) {
+    log(`Unexpected message during login: ${hex(data)}`, 'c-err');
+    ws.close();
+    return;
+  }
+  if (data[4] !== AUTH_VERSION) {
+    log(`Unsupported login version ${data[4]}`, 'c-err');
+    ws.close();
+    return;
+  }
+  const nonce = data.slice(5, 5 + NONCE_LEN);
+  maxFrame = data[5 + NONCE_LEN] | (data[6 + NONCE_LEN] << 8);
+  try {
+    const k = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const mac = await crypto.subtle.sign('HMAC', k, nonce);
+    ws.send(mac);
+  } catch (e) {
+    log(`HMAC failed: ${e.message}`, 'c-err');
+    ws.close();
+  }
+}
+
+function linkUp() {
+  setReady(true);
+  setState(`Connected, max frame ${maxFrame} bytes`, 'ok');
+  ping(true);
+}
+
+function disconnect() {
+  if (ws) {
+    userClosed = true;
+    ws.close(1000);
+  }
+}
+
+// ---- NG frames ----------------------------------------------------------------
+function sendNG(cmd, data) {
+  data = data || new Uint8Array(0);
+  if (data.length > PM3_CMD_DATA_SIZE) {
+    log(`Data too long (${data.length} > ${PM3_CMD_DATA_SIZE})`, 'c-err');
+    return false;
+  }
+  const f = new Uint8Array(8 + data.length + 2);
+  const v = new DataView(f.buffer);
+  v.setUint32(0, CMD_MAGIC, true);
+  v.setUint16(4, data.length | 0x8000, true);   // length:15, ng:1
+  v.setUint16(6, cmd, true);
+  f.set(data, 8);
+  v.setUint16(8 + data.length, CMD_POST_MAGIC, true);
+  if ($('show-frames').checked) {
+    log(`→ ${hex4(cmd)} len ${data.length}${data.length ? '  ' + hex(data.subarray(0, 64)) + (data.length > 64 ? ' …' : '') : ''}`, 'c-tx');
+  }
+  // The link is a byte stream: split to the server's frame limit
+  for (let off = 0; off < f.length; off += maxFrame) {
+    ws.send(f.subarray(off, off + maxFrame));
+  }
+  return true;
+}
+
+// Resolves with the response to cmd, or null on timeout / disconnect
+function request(cmd, data, timeoutMs) {
+  return new Promise((resolve) => {
+    const prev = pending.get(cmd);
+    if (prev) {
+      clearTimeout(prev.timer);
+      prev.resolve(null);
+    }
+    const timer = setTimeout(() => {
+      pending.delete(cmd);
+      resolve(null);
+    }, timeoutMs);
+    pending.set(cmd, { resolve, timer });
+    if (!sendNG(cmd, data)) {
+      clearTimeout(timer);
+      pending.delete(cmd);
+      resolve(null);
+    }
+  });
+}
+
+function receive(chunk) {
+  const merged = new Uint8Array(rx.length + chunk.length);
+  merged.set(rx);
+  merged.set(chunk, rx.length);
+  rx = merged;
+
+  for (;;) {
+    if (rx.length < 4) break;
+    const v = new DataView(rx.buffer, rx.byteOffset, rx.byteLength);
+
+    if (v.getUint32(0, true) !== RESP_MAGIC) {
+      // Legacy PacketResponseOLD has no magic, as in comms.c
+      if (rx.length < RESP_OLD_LEN) break;
+      const cmd = Number(v.getBigUint64(0, true) & 0xffffn);
+      handleFrame({ cmd, status: 0, reason: 0, ng: false, old: true, data: rx.slice(32, RESP_OLD_LEN), args: readArgs(v, 8) });
+      rx = rx.slice(RESP_OLD_LEN);
+      continue;
+    }
+
+    if (rx.length < RESP_PRE_LEN) break;
+    const lenNg = v.getUint16(4, true);
+    const len = lenNg & 0x7fff;
+    const total = RESP_PRE_LEN + len + 2;
+    if (rx.length < total) break;
+
+    const post = v.getUint16(RESP_PRE_LEN + len, true);
+    if (post !== RESP_POST_MAGIC) {
+      // The firmware stores the CRC byte-swapped: first = crc & 0xff in the high byte
+      const crc = crcA(rx, RESP_PRE_LEN + len);
+      if (post !== (((crc & 0xff) << 8) | (crc >> 8))) {
+        log(`Bad CRC on a frame for ${hex4(v.getUint16(8, true))}, dropped`, 'c-err');
+        rx = rx.slice(total);
+        continue;
+      }
+    }
+
+    const ng = (lenNg & 0x8000) !== 0;
+    const frame = {
+      cmd: v.getUint16(8, true),
+      status: v.getInt8(6),
+      reason: v.getInt8(7),
+      ng,
+      old: false,
+      data: rx.slice(RESP_PRE_LEN, RESP_PRE_LEN + len),
+    };
+    if (!ng && len >= 24) {
+      // MIX frame: three u64 args before the data
+      frame.args = readArgs(v, RESP_PRE_LEN);
+      frame.data = frame.data.slice(24);
+    }
+    handleFrame(frame);
+    rx = rx.slice(total);
+  }
+}
+
+function readArgs(v, off) {
+  return [0, 1, 2].map((i) => v.getBigUint64(off + i * 8, true));
+}
+
+function statusName(s) {
+  return PM3_STATUS[s] || `status ${s}`;
+}
+
+function handleFrame(f) {
+  if ($('show-frames').checked && f.cmd !== CMD.DEBUG_PRINT_STRING) {
+    const shown = f.data.subarray(0, 64);
+    log(`← ${hex4(f.cmd)} ${f.old ? 'OLD' : f.ng ? 'NG' : 'MIX'} ${statusName(f.status)} len ${f.data.length}${shown.length ? '  ' + hex(shown) + (f.data.length > 64 ? ' …' : '') : ''}`, 'c-rx');
+  }
+
+  switch (f.cmd) {
+    case CMD.DEBUG_PRINT_STRING: {
+      let flags, bytes;
+      if (f.ng) {
+        flags = f.data[0] | (f.data[1] << 8);
+        bytes = f.data.subarray(2);
+      } else {
+        const n = Math.min(Number(f.args[0]), f.data.length);
+        flags = Number(f.args[1]);
+        bytes = f.data.subarray(0, n);
+      }
+      // C string: the firmware may pad after the terminator
+      const nul = bytes.indexOf(0);
+      deviceText(new TextDecoder('latin1').decode(nul < 0 ? bytes : bytes.subarray(0, nul)), flags);
+      return;
+    }
+    case CMD.DEBUG_PRINT_INTEGERS: {
+      const a = f.args || [];
+      log('#db# ' + a.map((x) => '0x' + x.toString(16).padStart(8, '0')).join(', '));
+      return;
+    }
+    case CMD.DEBUG_PRINT_BYTES:
+      log('#db# ' + hex(f.data));
+      return;
+    case CMD.WTX:
+      return;   // device asks for more time, nothing to do
+    case CMD.DOWNLOADED_BIGBUF:
+      if (!pending.has(f.cmd)) {
+        return;   // filler data of the status speed test
+      }
+      break;
+  }
+
+  const p = pending.get(f.cmd);
+  if (p) {
+    clearTimeout(p.timer);
+    pending.delete(f.cmd);
+    p.resolve(f);
+  } else if (!$('show-frames').checked) {
+    log(`← ${hex4(f.cmd)} ${statusName(f.status)}, ${f.data.length} bytes (not waited for)`, 'c-dim');
+  }
+}
+
+// ---- commands -----------------------------------------------------------------
+async function ping(quiet) {
+  const payload = crypto.getRandomValues(new Uint8Array(32));
+  const t0 = performance.now();
+  const r = await request(CMD.PING, payload, 3000);
+  const ms = (performance.now() - t0).toFixed(1);
+  if (!r && !ws) {
+    return;   // link closed, onclose said why
+  }
+  if (!r) {
+    log(quiet ? 'The PM5 did not answer a ping: check that the firmware is running' : 'Ping: no reply', 'c-err');
+  } else if (r.status !== 0 || !sameBytes(r.data, payload)) {
+    log(`Ping: reply did not match (${statusName(r.status)})`, 'c-err');
+  } else {
+    log(`Ping: ${ms} ms round trip`, 'c-ok');
+  }
+}
+
+async function version() {
+  const r = await request(CMD.VERSION, null, 3000);
+  if (!r) {
+    log('Version: no reply', 'c-err');
+    return;
+  }
+  if (r.status !== 0 || r.data.length < 12) {
+    log(`Version: ${statusName(r.status)}`, 'c-err');
+    return;
+  }
+  const v = new DataView(r.data.buffer, r.data.byteOffset, r.data.byteLength);
+  const id = v.getUint32(0, true);
+  const sectionSize = v.getUint32(4, true);
+  const n = Math.min(v.getUint32(8, true), r.data.length - 12);
+  const text = new TextDecoder('latin1').decode(r.data.subarray(12, 12 + n)).replace(/\0+$/, '');
+  log(`Chip ID 0x${id.toString(16).padStart(8, '0')}, section size ${sectionSize}`, 'c-info');
+  deviceText(text, FLAG_NEWLINE);
+}
+
+async function status() {
+  log('Status: the device prints its report, this takes a few seconds…', 'c-info');
+  const r = await request(CMD.STATUS, null, 15000);
+  if (!r) {
+    log('Status: no reply', 'c-err');
+  } else if (r.status !== 0) {
+    log(`Status: ${statusName(r.status)}`, 'c-err');
+  }
+}
+
+async function caps() {
+  const r = await request(CMD.CAPABILITIES, null, 3000);
+  if (!r) {
+    log('Capabilities: no reply', 'c-err');
+    return;
+  }
+  log(`Capabilities (${r.data.length} bytes, struct in pm3_cmd.h): ${hex(r.data)}`, 'c-info');
+}
+
+function breakLoop() {
+  sendNG(CMD.BREAK_LOOP, null);
+  log('Sent CMD_BREAK_LOOP', 'c-info');
+}
+
+async function rawSend() {
+  const cmdBytes = parseHex($('raw-cmd').value);
+  if (!cmdBytes || cmdBytes.length < 1 || cmdBytes.length > 2) {
+    log('Command must be 1..2 bytes of hex, e.g. 0109', 'c-err');
+    return;
+  }
+  const cmd = cmdBytes.length === 2 ? (cmdBytes[0] << 8) | cmdBytes[1] : cmdBytes[0];
+  const data = parseHex($('raw-data').value);
+  if (data === null) {
+    log('Data must be hex', 'c-err');
+    return;
+  }
+  const r = await request(cmd, data, 5000);
+  if (!r) {
+    log(`${hex4(cmd)}: no reply within 5 s (some commands only print, or reply later)`, 'c-warn');
+    return;
+  }
+  log(`← ${hex4(cmd)} ${statusName(r.status)}, ${r.data.length} bytes${r.data.length ? ': ' + hex(r.data) : ''}`, r.status === 0 ? 'c-ok' : 'c-err');
+}
+
+// ---- wiring -------------------------------------------------------------------
+const actions = { ping: () => ping(false), version, status, caps, break: breakLoop };
+
+$('connect').addEventListener('click', connect);
+$('disconnect').addEventListener('click', disconnect);
+$('raw-send').addEventListener('click', rawSend);
+$('clear').addEventListener('click', () => {
+  con.replaceChildren();
+  inplaceLine = null;
+});
+for (const b of document.querySelectorAll('[data-cmd]')) {
+  b.addEventListener('click', () => ready && actions[b.dataset.cmd]());
+}
+for (const id of ['url', 'key']) {
+  $(id).addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !$('connect').disabled) connect();
+  });
+}
+
+const savedUrl = localStorage.getItem('pm5ws.url');
+if (savedUrl) {
+  $('url').value = savedUrl;
+}
+if (!window.isSecureContext) {
+  log('This page is not a secure context, so the login (WebCrypto) will not work. Open the file directly or from http://localhost.', 'c-warn');
+}
+log('Enter the server URL and key, then Connect.', 'c-dim');
+</script>
+</body>
+</html>

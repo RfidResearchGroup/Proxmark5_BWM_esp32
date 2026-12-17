@@ -27,6 +27,7 @@
 #include "app_udp_server.h"
 #include "app_udp_client.h"
 #include "app_mqtt_client.h"
+#include "app_ws_server.h"
 #include "app_ota_ops.h"
 #include "main_settings.h"
 #include "app_power.h"
@@ -66,6 +67,7 @@ typedef enum {
     WIFI_FORWARD_UDP_SERVER,
     WIFI_FORWARD_UDP_CLIENT,
     WIFI_FORWARD_MQTT_CLIENT,
+    WIFI_FORWARD_WS_SERVER,
     WIFI_FORWARD_TYPE_MAX, // Sentinel value for the total number of supported forwarding protocol types
 } wifi_forward_type_t;
 
@@ -260,12 +262,31 @@ static void on_ble_busy(bool busy) {
     app_power_hold_link_busy(busy);
 }
 
-static void on_tcp_link(bool connected) {
+static void on_wifi_link(bool connected) {
     uint8_t v = connected ? 1 : 0;
     if (s_link_wifi != v) {
         s_link_wifi = v;
         link_state_report();
     }
+}
+
+/**
+ * @brief Advertise (or withdraw) the WebSocket server over mDNS as _pm5-ws._tcp, with
+ * its path and login scheme in TXT records, so apps can find it without an IP address.
+ */
+static void ws_server_mdns_advertise(bool on) {
+    if (!on) {
+        app_wifi_mdns_service_remove("_pm5-ws", "_tcp");
+        return;
+    }
+    uint16_t port = 0;
+    uint8_t auth = 0;
+    char path[APP_WS_SERVER_PATH_MAX_LEN + 1] = { 0 };
+    if (app_ws_server_get_endpoint(&port, path, sizeof(path)) != ESP_OK ||
+        app_ws_server_get_auth_enable(&auth) != ESP_OK) {
+        return;
+    }
+    app_wifi_mdns_service_add("_pm5-ws", "_tcp", port, path, auth ? "hmac-sha256" : "none");
 }
 
 /**
@@ -295,6 +316,11 @@ static void on_wifi_connect_gotip(bool ip_changed) {
             break;
         case WIFI_FORWARD_MQTT_CLIENT:
             app_mqtt_start();
+            break;
+        case WIFI_FORWARD_WS_SERVER:
+            if (app_ws_server_start() == ESP_OK) {
+                ws_server_mdns_advertise(true);
+            }
             break;
         default:
             break;
@@ -326,6 +352,10 @@ static void on_wifi_disconnect(void) {
         case WIFI_FORWARD_MQTT_CLIENT:
             app_mqtt_stop();
             break;
+        case WIFI_FORWARD_WS_SERVER:
+            ws_server_mdns_advertise(false);
+            app_ws_server_stop();
+            break;
         default:
             break;
     }
@@ -346,7 +376,7 @@ static esp_err_t wifi_connect_init_additional(void) {
         case WIFI_FORWARD_TCP_SERVER:
             RETURN_ON_FAILURE(app_tcp_server_init()); // Init TCP server; do not start yet — wait for WiFi IP
             RETURN_ON_FAILURE(app_tcp_server_set_rx_callback(on_forward_data_received)); // Register rx callback to forward data to UART
-            RETURN_ON_FAILURE(app_tcp_server_set_link_callback(on_tcp_link));
+            RETURN_ON_FAILURE(app_tcp_server_set_link_callback(on_wifi_link));
             break;
         case WIFI_FORWARD_TCP_CLIENT:
             RETURN_ON_FAILURE(app_tcp_client_init());
@@ -363,6 +393,11 @@ static esp_err_t wifi_connect_init_additional(void) {
         case WIFI_FORWARD_MQTT_CLIENT:
             RETURN_ON_FAILURE(app_mqtt_init());
             RETURN_ON_FAILURE(app_mqtt_set_rx_callback(on_forward_data_received));
+            break;
+        case WIFI_FORWARD_WS_SERVER:
+            RETURN_ON_FAILURE(app_ws_server_init()); // Started on WiFi got-IP, like the TCP server
+            RETURN_ON_FAILURE(app_ws_server_set_rx_callback(on_forward_data_received));
+            RETURN_ON_FAILURE(app_ws_server_set_link_callback(on_wifi_link));
             break;
         default:
             break;
@@ -386,7 +421,7 @@ static esp_err_t wifi_connect_deinit_additional(void) {
         case WIFI_FORWARD_TCP_SERVER:
             RETURN_ON_FAILURE(app_tcp_server_set_rx_callback(NULL));
             RETURN_ON_FAILURE(app_tcp_server_deinit());
-            on_tcp_link(false);   // the server is gone, so is any client
+            on_wifi_link(false);   // the server is gone, so is any client
             break;
         case WIFI_FORWARD_TCP_CLIENT:
             RETURN_ON_FAILURE(app_tcp_client_set_rx_callback(NULL));
@@ -403,6 +438,12 @@ static esp_err_t wifi_connect_deinit_additional(void) {
         case WIFI_FORWARD_MQTT_CLIENT:
             RETURN_ON_FAILURE(app_mqtt_set_rx_callback(NULL));
             RETURN_ON_FAILURE(app_mqtt_deinit());
+            break;
+        case WIFI_FORWARD_WS_SERVER:
+            ws_server_mdns_advertise(false);
+            RETURN_ON_FAILURE(app_ws_server_set_rx_callback(NULL));
+            RETURN_ON_FAILURE(app_ws_server_deinit());
+            on_wifi_link(false);   // the server is gone, so is any client
             break;
         default:
             break;
@@ -446,6 +487,9 @@ static esp_err_t tx_data_forward_from_uart(uint8_t to, uint8_t *data, uint16_t l
                 break;
             case WIFI_FORWARD_MQTT_CLIENT:
                 err_net_send = app_mqtt_send(data, length);
+                break;
+            case WIFI_FORWARD_WS_SERVER:
+                err_net_send = app_ws_server_send(data, length);
                 break;
             default:
                 break;
@@ -896,7 +940,7 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
             static const char *const tasks[] = {
                 "main", "IDLE", "IDLE0", "Tmr Svc", "esp_timer", "sys_evt", "tiT", "wifi",
                 "nimble_host", "ble_ll", "bt_ll", "btController", "mdns", "mqtt_task", "uTask",
-                "tcp_server", "tcp_client", "udp_server", "udp_client", "wifiConnTask", "wifiScanTask",
+                "tcp_server", "tcp_client", "udp_server", "udp_client", "httpd", "wifiConnTask", "wifiScanTask",
             };
             uint8_t resp[6 + 2 * APP_UART_RX_ERR_COUNT + sizeof(tasks) / sizeof(tasks[0]) * (1 + 16 + 2)];
             uint32_t up = (uint32_t)(esp_timer_get_time() / 1000000);
@@ -3495,6 +3539,136 @@ static void on_uart_cmd_complete(PacketType_t type, uint16_t cmd, uint8_t *p_dat
                 break;
             }
             app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_GET_WS_SERVER_STATUS: {
+            uint8_t state;
+            esp_err_t err = app_ws_server_get_state(&state);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, &state, sizeof(state));
+            break;
+        }
+
+        case APP_CMD_START_WS_SERVER: {
+            esp_err_t err = app_ws_server_start();
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            ws_server_mdns_advertise(true);
+            app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_STOP_WS_SERVER: {
+            ws_server_mdns_advertise(false);
+            esp_err_t err = app_ws_server_stop();
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_SET_WS_SERVER_PORT: {
+            if (length != 2) {
+                uart_cmd_error_report(cmd, ESP_ERR_INVALID_ARG);
+                break;
+            }
+            esp_err_t err = app_ws_server_set_port(P2V(uint16_t, p_data));
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_GET_WS_SERVER_PORT: {
+            uint16_t port = 0;
+            esp_err_t err = app_ws_server_get_port(&port);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, (uint8_t *)&port, sizeof(port));
+            break;
+        }
+
+        case APP_CMD_SET_WS_SERVER_PATH: {
+            esp_err_t err = app_ws_server_set_path((const char *)p_data, length);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_GET_WS_SERVER_PATH: {
+            char path[APP_WS_SERVER_PATH_MAX_LEN + 1] = { 0 };
+            esp_err_t err = app_ws_server_get_path(path, sizeof(path));
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, (uint8_t *)path, strlen_or0(path, APP_WS_SERVER_PATH_MAX_LEN));
+            break;
+        }
+
+        case APP_CMD_SET_WS_SERVER_AUTH_ENABLE: {
+            if (length != 1) {
+                uart_cmd_error_report(cmd, ESP_ERR_INVALID_ARG);
+                break;
+            }
+            esp_err_t err = app_ws_server_set_auth_enable(p_data[0]);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            uint8_t state = 0;
+            if (app_ws_server_get_state(&state) == ESP_OK && state != 0) {
+                ws_server_mdns_advertise(true);
+            }
+            app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_GET_WS_SERVER_AUTH_ENABLE: {
+            uint8_t enable = 0;
+            esp_err_t err = app_ws_server_get_auth_enable(&enable);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, &enable, sizeof(enable));
+            break;
+        }
+
+        case APP_CMD_SET_WS_SERVER_AUTH_KEY: {
+            // Length is checked by the component (16..64 bytes)
+            esp_err_t err = app_ws_server_set_auth_key(p_data, length);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, NULL, 0);
+            break;
+        }
+
+        case APP_CMD_GET_WS_SERVER_AUTH_KEY_SET: {
+            uint8_t is_set = 0;
+            esp_err_t err = app_ws_server_get_auth_key_set(&is_set);
+            if (err != ESP_OK) {
+                uart_cmd_error_report(cmd, err);
+                break;
+            }
+            app_uart_send_response(cmd, &is_set, sizeof(is_set));
             break;
         }
 
