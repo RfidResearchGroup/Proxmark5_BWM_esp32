@@ -36,7 +36,8 @@
 // Replies keep the gateway's ARP entry; without them lwIP drops it after ARP_MAXAGE (300 s).
 #define WIFI_LINK_CHECK_INTERVAL_MS         (30000)
 #define WIFI_LINK_CHECK_MAX_MISSES          (2)
-#define WIFI_LINK_ARP_WAIT_MS               (1000)
+#define WIFI_LINK_ARP_WAIT_MS               (3000)
+#define WIFI_LINK_ARP_POLL_MS               (250)
 
 // Define standard max length, consistent with array size
 #define WIFI_SSID_MAX_LEN       sizeof(((wifi_config_t *)0)->sta.ssid)
@@ -163,9 +164,10 @@ static void ip_event_handler(void* arg, esp_event_base_t event_base, int32_t eve
 
         case IP_EVENT_STA_LOST_IP: {
             ESP_LOGW(TAG, "lost ip");
+            bool had_ip = s_ctx->wifi_got_ip;
             s_ctx->wifi_got_ip = false;
-            // rejoin, the link check can't probe without an IP
-            if ((s_ctx->wifi_connect_state == APP_WIFI_CONNECTED) && (s_ctx->reconnect_interval > 0)) {
+            // lease expired while connected: rejoin, the link check can't probe without an IP
+            if (had_ip && (s_ctx->wifi_connect_state == APP_WIFI_CONNECTED) && (s_ctx->reconnect_interval > 0)) {
                 esp_wifi_disconnect();
             }
             break;
@@ -214,7 +216,7 @@ static esp_err_t arp_probe_cb(void *ctx) {
             etharp_remove_static_entry(&p->ip);
         }
 #else
-        etharp_cleanup_netif(nif);
+#error "WiFi link check needs ETHARP_SUPPORT_STATIC_ENTRIES (CONFIG_LWIP_DHCPS_STATIC_ENTRIES)"
 #endif
         return (etharp_request(nif, &p->ip) == ERR_OK) ? ESP_OK : ESP_FAIL;
     }
@@ -238,12 +240,18 @@ static int gateway_arp_check(uint32_t *gw) {
     if (esp_netif_tcpip_exec(arp_probe_cb, &p) != ESP_OK) {
         return -1;
     }
-    vTaskDelay(pdMS_TO_TICKS(WIFI_LINK_ARP_WAIT_MS));
+    // power save can hold the reply at the AP until the next DTIM
     p.send = false;
-    if (esp_netif_tcpip_exec(arp_probe_cb, &p) != ESP_OK) {
-        return -1;
+    for (uint32_t t = 0; t < WIFI_LINK_ARP_WAIT_MS; t += WIFI_LINK_ARP_POLL_MS) {
+        vTaskDelay(pdMS_TO_TICKS(WIFI_LINK_ARP_POLL_MS));
+        if (esp_netif_tcpip_exec(arp_probe_cb, &p) != ESP_OK) {
+            return -1;
+        }
+        if (p.found) {
+            return 1;
+        }
     }
-    return p.found ? 1 : 0;
+    return 0;
 }
 
 /**
@@ -697,6 +705,7 @@ esp_err_t app_wifi_connect_deinit(void) {
  * @return esp_err_t Return value from esp_wifi_set_config
  */
 static inline esp_err_t app_wifi_connect_set_save(void) {
+    s_gw_seen = 0; // may be another network now
     return esp_wifi_set_config(WIFI_IF_STA, &s_ctx->wifi_config); // Set to underlying config, this interface will call NVS for persistence
 }
 
