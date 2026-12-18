@@ -221,10 +221,20 @@ static void on_wifi_scan_result_report(wifi_scan_result_t *result, uint8_t count
 static volatile bool s_fwd_tagged = false;
 
 static void forward_to_host(uint8_t ep, uint8_t *data, uint16_t length) {
+    esp_err_t err;
     if (s_fwd_tagged) {
-        app_uart_send_broadcast_tagged(APP_BROADCAST_DATA_FORWARD_FROM, ep, (const uint8_t *)data, length);
+        err = app_uart_send_broadcast_tagged(APP_BROADCAST_DATA_FORWARD_FROM, ep, (const uint8_t *)data, length);
     } else {
-        app_uart_send_broadcast(APP_BROADCAST_DATA_FORWARD, (const uint8_t *)data, length); // Return value can be ignored
+        err = app_uart_send_broadcast(APP_BROADCAST_DATA_FORWARD, (const uint8_t *)data, length);
+    }
+    // A drop here is invisible from both ends: the central's Write Command cannot
+    // draw an error, and the host simply never sees the frame.
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "forward to host FAILED: ep=%u tagged=%d len=%u err=%s",
+                 (unsigned)ep, (int)s_fwd_tagged, (unsigned)length, esp_err_to_name(err));
+    } else {
+        ESP_LOGD(TAG, "forwarded to host: ep=%u tagged=%d len=%u",
+                 (unsigned)ep, (int)s_fwd_tagged, (unsigned)length);
     }
 }
 
