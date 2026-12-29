@@ -66,7 +66,6 @@ The repo ships a few defaults:
 | file                          | use                                                        |
 |-------------------------------|------------------------------------------------------------|
 | `sdkconfig.defaults`          | **default — use this.** Includes the GigaDevice flash driver. |
-| `sdkconfig.defaults.mini`     | smaller build (trimmed features)                           |
 | `sdkconfig.defaults.dram_optimised` | DRAM-tight build. Uses the ROM flash driver and **disables the GD chip driver** — avoid on GD-flash modules unless you know you need it. |
 
 `idf.py` applies `sdkconfig.defaults` automatically. To use a variant, pass it:

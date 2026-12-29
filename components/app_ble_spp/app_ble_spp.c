@@ -1003,7 +1003,7 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
 
             // Request larger MTU to improve data transfer efficiency
             ble_att_set_preferred_mtu(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU);
-#if CONFIG_BT_NIMBLE_GATT_CLIENT   // off in sdkconfig.defaults.mini
+#if CONFIG_BT_NIMBLE_GATT_CLIENT
             rc = ble_gattc_exchange_mtu(event->connect.conn_handle, NULL, NULL);
             if (rc != 0) {
                 ESP_LOGW(TAG, "MTU exchange failed: rc=%d", rc);
