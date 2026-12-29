@@ -35,6 +35,8 @@
 // While connected, ARP the gateway: the AP can drop the station without a deauth.
 // Replies keep the gateway's ARP entry; without them lwIP drops it after ARP_MAXAGE (300 s).
 #define WIFI_LINK_CHECK_INTERVAL_MS         (30000)
+// First check after joining: misses only count once the gateway has answered
+#define WIFI_LINK_FIRST_CHECK_MS            (3000)
 #define WIFI_LINK_CHECK_MAX_MISSES          (2)
 #define WIFI_LINK_ARP_WAIT_MS               (3000)
 #define WIFI_LINK_ARP_POLL_MS               (250)
@@ -359,6 +361,7 @@ static void wifi_connect_task(void *pvParameters) {
                 bool cbk_first_run = true;
                 uint8_t misses = 0;
                 s_rx_seen = false;
+                uint32_t check_ms = WIFI_LINK_FIRST_CHECK_MS;
                 EventBits_t bits;
                 do {
                     bits = xEventGroupWaitBits(
@@ -366,8 +369,11 @@ static void wifi_connect_task(void *pvParameters) {
                         WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT,
                         pdTRUE,
                         pdFALSE,
-                        pdMS_TO_TICKS(WIFI_LINK_CHECK_INTERVAL_MS)
+                        pdMS_TO_TICKS(check_ms)
                     ) & (WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT);
+                    if (s_ctx->wifi_got_ip) {
+                        check_ms = WIFI_LINK_CHECK_INTERVAL_MS;
+                    }
                     // with reconnect_interval 0 a disconnect is final, so don't cause one
                     if ((bits == 0) && s_ctx->wifi_got_ip && (s_ctx->reconnect_interval > 0)) {
                         uint32_t gw = 0;
