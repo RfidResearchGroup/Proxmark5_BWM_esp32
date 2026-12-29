@@ -229,6 +229,7 @@ static void forward_to_host(uint8_t ep, uint8_t *data, uint16_t length) {
 }
 
 static void on_forward_data_received(uint8_t *data, uint16_t length) {
+    app_wifi_connect_note_rx();
     forward_to_host(FWD_EP_WIFI, data, length);
 }
 

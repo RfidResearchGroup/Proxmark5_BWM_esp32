@@ -192,6 +192,12 @@ static void notify_disconnect(bool *firstRun) {
 
 // a gateway that never answered ARP is not counted against the link
 static uint32_t s_gw_seen;
+// forward data arrived since the last link check
+static volatile bool s_rx_seen;
+
+void app_wifi_connect_note_rx(void) {
+    s_rx_seen = true;
+}
 
 typedef struct {
     ip4_addr_t ip;
@@ -227,7 +233,7 @@ static esp_err_t arp_probe_cb(void *ctx) {
 /**
  * @brief Send an ARP request to the gateway, then look for its ARP entry
  *
- * @return 1 gateway answered, 0 no answer, -1 could not probe
+ * @return 1 gateway answered, 0 no answer, -1 could not probe or interrupted
  */
 static int gateway_arp_check(uint32_t *gw) {
     esp_netif_ip_info_t info;
@@ -243,7 +249,17 @@ static int gateway_arp_check(uint32_t *gw) {
     // power save can hold the reply at the AP until the next DTIM
     p.send = false;
     for (uint32_t t = 0; t < WIFI_LINK_ARP_WAIT_MS; t += WIFI_LINK_ARP_POLL_MS) {
-        vTaskDelay(pdMS_TO_TICKS(WIFI_LINK_ARP_POLL_MS));
+        // leave the bits set, the caller's wait handles them
+        EventBits_t bits = xEventGroupWaitBits(
+            s_ctx->wifi_event_group,
+            WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT,
+            pdFALSE,
+            pdFALSE,
+            pdMS_TO_TICKS(WIFI_LINK_ARP_POLL_MS)
+        );
+        if (bits & (WIFI_DISCONNECTED_BIT | WIFI_CONNECT_STOP_BIT)) {
+            return -1;
+        }
         if (esp_netif_tcpip_exec(arp_probe_cb, &p) != ESP_OK) {
             return -1;
         }
@@ -342,6 +358,7 @@ static void wifi_connect_task(void *pvParameters) {
                 // Below waiting for WiFi disconnect or stop event can trigger disconnect callback only once
                 bool cbk_first_run = true;
                 uint8_t misses = 0;
+                s_rx_seen = false;
                 EventBits_t bits;
                 do {
                     bits = xEventGroupWaitBits(
@@ -355,13 +372,18 @@ static void wifi_connect_task(void *pvParameters) {
                     if ((bits == 0) && s_ctx->wifi_got_ip && (s_ctx->reconnect_interval > 0)) {
                         uint32_t gw = 0;
                         int res = gateway_arp_check(&gw);
+                        bool rx_seen = s_rx_seen;
+                        s_rx_seen = false;
                         if (res > 0) {
                             s_gw_seen = gw;
                             misses = 0;
+                        } else if (rx_seen) {
+                            misses = 0; // the link works, only the gateway is gone
                         } else if ((res == 0) && (gw == s_gw_seen) && (++misses >= WIFI_LINK_CHECK_MAX_MISSES)
                                    && (s_ctx->reconnect_interval > 0)) {
                             ESP_LOGW(TAG, "gateway not answering ARP, leaving the AP to rejoin");
                             misses = 0;
+                            s_gw_seen = 0; // rejoin once, until the gateway answers again
                             // WIFI_EVENT_STA_DISCONNECTED follows and ends this wait
                             esp_wifi_disconnect();
                         }
