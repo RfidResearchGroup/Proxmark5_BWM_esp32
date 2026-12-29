@@ -504,6 +504,22 @@ static void app_ble_log_enc_status(int status) {
 }
 
 /**
+ * @brief Decides what NimBLE does when its bond store is full.
+ *
+ * A stale address record fills the one slot we have. The default handler would then
+ * remove the bond that was just made and drop the link. Refuse the record instead,
+ * it is only read to unpair by random address.
+ */
+static int ble_spp_store_status(struct ble_store_status_event *event, void *arg) {
+    if (event->event_code == BLE_STORE_EVENT_OVERFLOW &&
+            event->overflow.obj_type == BLE_STORE_OBJ_TYPE_PEER_ADDR) {
+        ESP_LOGW(TAG, "address record not stored, table is full");
+        return BLE_HS_ESTORE_CAP;
+    }
+    return ble_store_util_status_rr(event, arg);
+}
+
+/**
  * @brief Applies the security manager configuration.
  * 
  * @param bonding Whether bonding is enabled
@@ -1263,7 +1279,7 @@ esp_err_t app_ble_start(void) {
         ble_hs_cfg.reset_cb = ble_spp_server_on_reset;
         ble_hs_cfg.sync_cb = ble_spp_server_on_sync;
         ble_hs_cfg.gatts_register_cb = gatt_svr_register_cb;
-        ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+        ble_hs_cfg.store_status_cb = ble_spp_store_status;
         app_ble_apply_sm_cfg(s_ctx->bonding);
 
         // Reset spp_chr_val_handle to 0 to indicate the characteristic is not yet registered;
