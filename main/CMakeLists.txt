@@ -17,6 +17,7 @@ set(components
     app_mqtt_client 
     app_tcp_client 
     app_tcp_server 
+    app_ws_server 
     app_udp_client 
     app_udp_server 
     app_wifi_scanner 
