@@ -9,7 +9,7 @@ CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=n
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
-CONFIG_BT_NIMBLE_MAX_BONDS=4
+CONFIG_BT_NIMBLE_MAX_BONDS=3
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=512
 CONFIG_BT_NIMBLE_LOG_LEVEL_NONE=y
@@ -80,12 +80,11 @@ CONFIG_PM_RTOS_IDLE_OPT=n
 CONFIG_SPI_FLASH_ROM_IMPL=y
 # Ring buffer code in flash (IDF 5.x; 6.x default), ISR parts stay in IRAM.
 CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
-# One link, four bonds. A bond stores a CCCD per subscribed characteristic: Service
+# One link, three bonds. A bond stores a CCCD per subscribed characteristic: Service
 # Changed (Apple subscribes on every bonded link), Battery Level and SPP. When the
 # store is full, the subscribe fails with a bogus ATT error 0x05/0x06.
-CONFIG_BT_NIMBLE_MAX_CCCDS=12
-# One entry per bond plus NimBLE's own. 5 is the C2 maximum, so no more than 4 bonds:
-# a phone that is not in the list can't reconnect once its random address changes.
-CONFIG_BT_LE_LL_RESOLV_LIST_SIZE=5
+CONFIG_BT_NIMBLE_MAX_CCCDS=9
+# More bonds need a larger BT_LE_LL_RESOLV_LIST_SIZE (default 4, C2 maximum 5): one
+# entry per bond plus NimBLE's own, or a phone can't reconnect with a new random address.
 CONFIG_BT_NIMBLE_GATT_MAX_PROCS=3
 CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT=15
