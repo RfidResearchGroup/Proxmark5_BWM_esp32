@@ -506,9 +506,9 @@ static void app_ble_log_enc_status(int status) {
 /**
  * @brief Decides what NimBLE does when its bond store is full.
  *
- * A stale address record fills the one slot we have. The default handler would then
- * remove the bond that was just made and drop the link. Refuse the record instead,
- * it is only read to unpair by random address.
+ * Bonds: the default handler removes the oldest one. Address records can be stale and
+ * fill the table before the bonds do; the default handler would then remove a good bond.
+ * Refuse the record instead, it is only read to unpair by random address.
  */
 static int ble_spp_store_status(struct ble_store_status_event *event, void *arg) {
     if (event->event_code == BLE_STORE_EVENT_OVERFLOW &&
