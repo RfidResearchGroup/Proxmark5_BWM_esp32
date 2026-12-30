@@ -503,18 +503,67 @@ static void app_ble_log_enc_status(int status) {
     ESP_LOGE(TAG, "connection encryption failed, status: %d", status);
 }
 
+// NimBLE host function without a public header
+int ble_hs_pvcy_remove_entry(uint8_t addr_type, const uint8_t *addr);
+
+/**
+ * @brief Removes a bond from the store and from the controller's resolving list.
+ *
+ * ble_store_util_delete_peer() leaves the resolving list entry behind, and
+ * ble_gap_unpair() drops the link. Advertising must be off.
+ *
+ * @return int 0 on success, NimBLE error code on failure
+ */
+static int app_ble_remove_bond(const ble_addr_t *peer) {
+    // the list is rebuilt from the store at stack start
+    if (s_ctx->state == APP_BLE_STATE_RUNNING) {
+        // fails for a peer that gave no IRK, it has no entry
+        ble_hs_pvcy_remove_entry(peer->type, peer->val);
+    }
+    return ble_store_util_delete_peer(peer);
+}
+
+static bool app_ble_is_bonded(const ble_addr_t *peer) {
+    struct ble_store_key_sec key = { .peer_addr = *peer };
+    struct ble_store_value_sec value;
+    return ble_store_read_our_sec(&key, &value) == 0;
+}
+
 /**
  * @brief Decides what NimBLE does when its bond store is full.
  *
  * Bonds: the default handler removes the oldest one. Address records can be stale and
  * fill the table before the bonds do; the default handler would then remove a good bond.
  * Refuse the record instead, it is only read to unpair by random address.
+ * A pairing without the passkey must not push out a good bond: refuse its keys, and
+ * the subscriptions NimBLE stores for it afterwards.
  */
 static int ble_spp_store_status(struct ble_store_status_event *event, void *arg) {
-    if (event->event_code == BLE_STORE_EVENT_OVERFLOW &&
-            event->overflow.obj_type == BLE_STORE_OBJ_TYPE_PEER_ADDR) {
-        ESP_LOGW(TAG, "address record not stored, table is full");
-        return BLE_HS_ESTORE_CAP;
+    if (event->event_code == BLE_STORE_EVENT_OVERFLOW) {
+        const union ble_store_value *value = event->overflow.value;
+        switch (event->overflow.obj_type) {
+        case BLE_STORE_OBJ_TYPE_PEER_ADDR:
+            ESP_LOGW(TAG, "address record not stored, table is full");
+            return BLE_HS_ESTORE_CAP;
+        case BLE_STORE_OBJ_TYPE_OUR_SEC:
+        case BLE_STORE_OBJ_TYPE_PEER_SEC:
+            if (!value->sec.authenticated) {
+                return BLE_HS_ESTORE_CAP;
+            }
+            break;
+        case BLE_STORE_OBJ_TYPE_CCCD:
+            if (!app_ble_is_bonded(&value->cccd.peer_addr)) {
+                return BLE_HS_ESTORE_CAP;
+            }
+            break;
+        case BLE_STORE_OBJ_TYPE_CSFC:
+            if (!app_ble_is_bonded(&value->csfc.peer_addr)) {
+                return BLE_HS_ESTORE_CAP;
+            }
+            break;
+        default:
+            break;
+        }
     }
     return ble_store_util_status_rr(event, arg);
 }
@@ -1042,6 +1091,11 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
         if (s_ctx->link_callback) {
             s_ctx->link_callback(false);
         }
+        // Not in ENC_CHANGE: NimBLE stores the subscriptions after that event
+        if (s_ctx->bonding && event->disconnect.conn.sec_state.bonded &&
+                !event->disconnect.conn.sec_state.authenticated) {
+            app_ble_remove_bond(&event->disconnect.conn.peer_id_addr);
+        }
         s_adv_slow = false;   // just been in use: be quick to find again
         ble_spp_server_advertise();
         return 0;
@@ -1050,6 +1104,14 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
         // Encryption has been enabled or disabled for this connection.
         if (event->enc_change.status == 0) {
             ESP_LOGI(TAG, "connection encrypted!");
+            // NimBLE completes a Just Works bond even with sm_mitm set, and the SPP
+            // characteristic is AUTHEN-gated, so the link ends up bonded but unusable.
+            // Reject here, where pairing can still fail visibly.
+            rc = ble_gap_conn_find(event->enc_change.conn_handle, &desc);
+            if (rc == 0 && s_ctx->bonding && !desc.sec_state.authenticated) {
+                ESP_LOGW(TAG, "pairing without the passkey, rejecting");
+                ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_AUTH_FAIL);
+            }
         } else {
             app_ble_log_enc_status(event->enc_change.status);
             // When bonding is disabled: the phone may hold a saved LTK and try to resume
@@ -1074,7 +1136,7 @@ static int ble_spp_server_gap_event(struct ble_gap_event *event, void *arg) {
             ESP_LOGE(TAG, "failed to find connection, error code %d", rc);
             return rc;
         }
-        ble_store_util_delete_peer(&desc.peer_id_addr);
+        app_ble_remove_bond(&desc.peer_id_addr);
         // Return BLE_GAP_REPEAT_PAIRING_RETRY to indicate that the host should
         // continue with pairing operation
         ESP_LOGI(TAG, "repairing...");
@@ -2031,6 +2093,11 @@ esp_err_t app_ble_get_bonded_device_address(uint8_t index, uint8_t addr[BLE_DEV_
     return ESP_OK;
 }
 
+// The controller refuses resolving list changes while advertising.
+static bool app_ble_pause_adv(void) {
+    return s_ctx->state == APP_BLE_STATE_RUNNING && ble_gap_adv_active() && ble_gap_adv_stop() == 0;
+}
+
 /**
  * @brief Removes a bonded device by index.
  * 
@@ -2050,7 +2117,11 @@ esp_err_t app_ble_del_bonded_device(uint8_t index) {
     }
 
     // Delete the bonded device at the resolved address and type
-    const int rc = ble_store_util_delete_peer(&addr);
+    const bool was_adv = app_ble_pause_adv();
+    const int rc = app_ble_remove_bond(&addr);
+    if (was_adv) {
+        ble_spp_server_advertise();
+    }
     return (rc == 0) ? ESP_OK : ESP_FAIL;
 }
 
@@ -2065,7 +2136,18 @@ esp_err_t app_ble_clear_bonded(void) {
         return ESP_ERR_INVALID_STATE;
     }
 
+    ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+    int num_peers = 0;
+    const bool was_adv = app_ble_pause_adv();
+    if (ble_store_util_bonded_peers(peers, &num_peers, CONFIG_BT_NIMBLE_MAX_BONDS) == 0) {
+        for (int i = 0; i < num_peers; i++) {
+            app_ble_remove_bond(&peers[i]);
+        }
+    }
     const int rc = ble_store_clear();
+    if (was_adv) {
+        ble_spp_server_advertise();
+    }
     return (rc == 0) ? ESP_OK : ESP_FAIL;
 }
 
