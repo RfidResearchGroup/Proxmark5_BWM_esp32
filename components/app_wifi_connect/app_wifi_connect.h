@@ -23,6 +23,8 @@ esp_err_t app_wifi_connect_init(void);
 esp_err_t app_wifi_connect_deinit(void);
 esp_err_t app_wifi_connect_start(void);
 esp_err_t app_wifi_connect_stop(void);
+// Call when forward data arrives over WiFi: it proves the link works
+void app_wifi_connect_note_rx(void);
 
 esp_err_t app_wifi_connect_wait_finish(uint8_t timeout, uint8_t *result, uint8_t *err_reason);
 esp_err_t app_wifi_connect_get_status(uint8_t *status);
